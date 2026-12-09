@@ -1,0 +1,11 @@
+/target/
+/dist/
+*.exe
+config.toml
+*.log
+*.png
+!assets/icons/*.png
+!assets/icon_64.png
+snapshot.png
+.DS_Store
+Thumbs.db

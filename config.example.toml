@@ -1,0 +1,65 @@
+# Copy this file to config.toml or configure everything visually via the Tray -> Visual Zone Picker & Settings.
+# Leave ffmpeg_path / mpv_path empty to auto-discover from PATH or common install directories.
+
+[paths]
+ffmpeg_path = ""
+mpv_path = ""
+
+[stream]
+# Input source mode: "rtsp" | "webcam" | "video_file"
+mode = "rtsp"
+# Low-resolution sub-stream used for background motion monitoring
+rtsp_sub_url = ""
+# Full-resolution main stream used for the popup window
+rtsp_main_url = ""
+# DirectShow device name when mode = "webcam" (e.g. "HD Pro Webcam C920" or "OBS Virtual Camera")
+webcam_device = ""
+# Local video file path when mode = "video_file" (loops automatically for offline testing)
+video_file_path = ""
+# Socket I/O timeout in seconds before treating an unresponsive RTSP stream as disconnected
+stream_timeout_seconds = 10
+# Number of failed reconnect attempts before showing a Windows notification
+reconnect_notify_after = 3
+
+[detection]
+# Frames per second sampled from the sub-stream for motion math (e.g. 10)
+check_fps = 10
+# Per-pixel brightness difference threshold (1..255)
+pixel_diff_threshold = 24
+# Fraction of a zone's pixels that must change to count as a hit (0.01..1.0)
+min_changed_ratio = 0.045
+# Consecutive motion frames required in a zone before triggering (filters 1-frame rain streaks)
+min_consecutive_hits = 2
+# If this fraction of the area OUTSIDE all zones shifts at once, treat it as lightning/headlights/IR and ignore
+global_flash_threshold = 0.28
+# Background adaptation rate when idle (smaller = adapts slower to lingering objects)
+bg_alpha = 0.04
+# Normalized detection boxes [0.0 .. 1.0]: { x, y, w, h }
+zones = []
+
+[popup]
+# Auto-close timeout in seconds
+duration_seconds = 12
+# Reset/extend auto-close countdown if motion continues while popup is open
+extend_on_motion = true
+# Cooldown in seconds after popup closes before re-triggering
+cooldown_seconds = 2
+# Make popup non-focusable and mouse click-through
+click_through = true
+# Extra mpv arguments if desired
+hwdec = "auto"
+
+# Optional normalized crop box [0.0 .. 1.0] applied via mpv --video-crop
+# popup_crop = { x = 0.2, y = 0.1, w = 0.5, h = 0.7 }
+
+# Saved popup window placement in physical screen pixels (set interactively via Place/Resize Popup)
+# [popup.geometry]
+# x = 20
+# y = 20
+# width = 640
+# height = 360
+
+[popup.zoom]
+video_zoom = 0.0
+video_pan_x = 0.0
+video_pan_y = 0.0
