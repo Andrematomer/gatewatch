@@ -1,4 +1,4 @@
-use crate::config::{Config, DetectionConfig, NormRect, SourceMode};
+use crate::config::{Config, DetectionConfig, NormRect, QuadZone, SourceMode};
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
@@ -27,6 +27,16 @@ pub struct DetectionOutcome {
     pub global_flash: bool,
 }
 
+#[derive(Clone)]
+pub struct YuvFrame {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+pub type SharedYuvFrame = Arc<Mutex<Option<YuvFrame>>>;
+
 pub struct MotionDetector {
     width: usize,
     height: usize,
@@ -35,12 +45,13 @@ pub struct MotionDetector {
     warmup_remaining: u32,
     zone_hits: Vec<u32>,
     outside_mask: Vec<bool>,
-    cached_zones: Vec<NormRect>,
-    pixel_zones: Vec<(usize, usize, usize, usize)>,
+    pixel_active: Vec<bool>,
+    cached_zones: Vec<QuadZone>,
+    zone_pixels: Vec<Vec<(usize, usize)>>,
 }
 
 impl MotionDetector {
-    pub fn new(width: usize, height: usize, zones: &[NormRect]) -> Self {
+    pub fn new(width: usize, height: usize, zones: &[QuadZone]) -> Self {
         let mut det = Self {
             width,
             height,
@@ -49,41 +60,56 @@ impl MotionDetector {
             warmup_remaining: 8,
             zone_hits: Vec::new(),
             outside_mask: Vec::new(),
+            pixel_active: vec![false; width * height],
             cached_zones: Vec::new(),
-            pixel_zones: Vec::new(),
+            zone_pixels: Vec::new(),
         };
         det.rebuild_zone_cache(zones);
         det
     }
 
-    pub fn rebuild_zone_cache(&mut self, zones: &[NormRect]) {
+    pub fn rebuild_zone_cache(&mut self, zones: &[QuadZone]) {
         if self.cached_zones == zones && !self.outside_mask.is_empty() {
             return;
         }
         self.cached_zones = zones.to_vec();
         self.zone_hits = vec![0; zones.len()];
-        self.pixel_zones.clear();
+        self.zone_pixels.clear();
         self.outside_mask = vec![true; self.width * self.height];
 
+        let fw = self.width.max(1) as f32;
+        let fh = self.height.max(1) as f32;
+
         for z in zones {
-            let (px, py, pw, ph) = z.to_pixel_rect(self.width as u32, self.height as u32);
+            let mut sanitized = *z;
+            sanitized.sanitize();
+            let bbox = sanitized.bounding_box();
+            let (px, py, pw, ph) = bbox.to_pixel_rect(self.width as u32, self.height as u32);
             let x0 = px as usize;
             let y0 = py as usize;
             let x1 = (x0 + pw as usize).min(self.width);
             let y1 = (y0 + ph as usize).min(self.height);
-            self.pixel_zones.push((x0, y0, x1, y1));
+
+            let mut coords = Vec::new();
             for y in y0..y1 {
+                let ny = (y as f32 + 0.5) / fh;
                 let row = y * self.width;
                 for x in x0..x1 {
-                    self.outside_mask[row + x] = false;
+                    let nx = (x as f32 + 0.5) / fw;
+                    if sanitized.contains_norm(nx, ny) {
+                        self.outside_mask[row + x] = false;
+                        coords.push((x, y));
+                    }
                 }
             }
+            self.zone_pixels.push(coords);
         }
     }
 
-    pub fn evaluate_frame(&mut self, frame: &[u8], cfg: &DetectionConfig) -> DetectionOutcome {
+    pub fn evaluate_frame(&mut self, y_plane: &[u8], cfg: &DetectionConfig) -> DetectionOutcome {
         let total = self.width * self.height;
-        assert_eq!(frame.len(), total, "Frame length mismatch");
+        assert!(y_plane.len() >= total, "Y plane length mismatch");
+        let frame = &y_plane[..total];
         self.rebuild_zone_cache(&cfg.zones);
 
         if !self.initialized {
@@ -101,7 +127,7 @@ impl MotionDetector {
         let thresh = cfg.pixel_diff_threshold.max(1) as f32;
         let neighbor_thresh = (thresh * 0.65).max(1.0);
 
-        // 1. Sample OUTSIDE all zones (2x2 stride) to detect lightning / headlights / IR switch.
+        // 1. Sample OUTSIDE all quadrilateral zones (2x2 stride) to catch lightning / headlights / IR switch.
         let mut outside_samples: usize = 0;
         let mut outside_changed: usize = 0;
         for y in (0..self.height).step_by(2) {
@@ -121,18 +147,13 @@ impl MotionDetector {
         } else {
             0.0
         };
-
         let global_flash = outside_samples > 0 && outside_changed_ratio >= cfg.global_flash_threshold;
 
         if self.warmup_remaining > 0 || global_flash {
             if self.warmup_remaining > 0 {
                 self.warmup_remaining -= 1;
             }
-            let alpha = if global_flash {
-                0.35_f32
-            } else {
-                0.25_f32
-            };
+            let alpha = if global_flash { 0.35_f32 } else { 0.25_f32 };
             for i in 0..total {
                 self.bg[i] += alpha * (frame[i] as f32 - self.bg[i]);
             }
@@ -144,30 +165,29 @@ impl MotionDetector {
             };
         }
 
-        // 2. Evaluate each target zone with 4-neighbor spatial support (rejects isolated 1px noise/rain specks).
+        // 2. Evaluate each precomputed quadrilateral pixel list with 4-neighbor spatial support.
         let mut active_zones = Vec::new();
-        let mut zone_active_flags = vec![false; self.pixel_zones.len()];
+        self.pixel_active.fill(false);
 
-        for (zi, &(x0, y0, x1, y1)) in self.pixel_zones.iter().enumerate() {
-            let area = (x1.saturating_sub(x0)) * (y1.saturating_sub(y0));
+        for (zi, coords) in self.zone_pixels.iter().enumerate() {
+            let area = coords.len();
             if area == 0 {
                 continue;
             }
             let mut changed = 0usize;
-            for y in y0..y1 {
-                let row = y * self.width;
-                for x in x0..x1 {
-                    let idx = row + x;
-                    let diff = (frame[idx] as f32 - self.bg[idx]).abs();
-                    if diff > thresh && self.has_neighbor_support(frame, x, y, neighbor_thresh) {
-                        changed += 1;
-                    }
+            for &(x, y) in coords {
+                let idx = y * self.width + x;
+                let diff = (frame[idx] as f32 - self.bg[idx]).abs();
+                if diff > thresh && self.has_neighbor_support(frame, x, y, neighbor_thresh) {
+                    changed += 1;
                 }
             }
             let ratio = changed as f32 / area as f32;
             if ratio >= cfg.min_changed_ratio {
                 self.zone_hits[zi] = self.zone_hits[zi].saturating_add(1);
-                zone_active_flags[zi] = true;
+                for &(x, y) in coords {
+                    self.pixel_active[y * self.width + x] = true;
+                }
                 if self.zone_hits[zi] >= cfg.min_consecutive_hits.max(1) {
                     active_zones.push(zi);
                 }
@@ -176,27 +196,13 @@ impl MotionDetector {
             }
         }
 
-        // 3. Adapt background slowly; freeze/slow down even more inside active zones.
+        // 3. Adapt background slowly; slow down further inside active zones so lingering people don't fade out.
         let base_alpha = cfg.bg_alpha.clamp(0.001, 0.5);
         for i in 0..total {
-            let alpha = if self.outside_mask[i] {
-                base_alpha
+            let alpha = if self.pixel_active[i] {
+                base_alpha * 0.08
             } else {
-                // Inside a zone: check if any zone containing it is currently active
-                let y = i / self.width;
-                let x = i % self.width;
-                let mut is_active = false;
-                for (zi, &(x0, y0, x1, y1)) in self.pixel_zones.iter().enumerate() {
-                    if zone_active_flags[zi] && x >= x0 && x < x1 && y >= y0 && y < y1 {
-                        is_active = true;
-                        break;
-                    }
-                }
-                if is_active {
-                    base_alpha * 0.08
-                } else {
-                    base_alpha
-                }
+                base_alpha
             };
             self.bg[i] += alpha * (frame[i] as f32 - self.bg[i]);
         }
@@ -210,33 +216,93 @@ impl MotionDetector {
 
     #[inline]
     fn has_neighbor_support(&self, frame: &[u8], x: usize, y: usize, nthresh: f32) -> bool {
-        let mut count = 0u8;
-        if x > 0 {
-            let idx = y * self.width + (x - 1);
-            if (frame[idx] as f32 - self.bg[idx]).abs() > nthresh {
-                count += 1;
-            }
+        if x > 0 && (frame[y * self.width + (x - 1)] as f32 - self.bg[y * self.width + (x - 1)]).abs() > nthresh {
+            return true;
         }
-        if x + 1 < self.width {
-            let idx = y * self.width + (x + 1);
-            if (frame[idx] as f32 - self.bg[idx]).abs() > nthresh {
-                count += 1;
-            }
+        if x + 1 < self.width && (frame[y * self.width + (x + 1)] as f32 - self.bg[y * self.width + (x + 1)]).abs() > nthresh {
+            return true;
         }
-        if y > 0 {
-            let idx = (y - 1) * self.width + x;
-            if (frame[idx] as f32 - self.bg[idx]).abs() > nthresh {
-                count += 1;
-            }
+        if y > 0 && (frame[(y - 1) * self.width + x] as f32 - self.bg[(y - 1) * self.width + x]).abs() > nthresh {
+            return true;
         }
-        if y + 1 < self.height {
-            let idx = (y + 1) * self.width + x;
-            if (frame[idx] as f32 - self.bg[idx]).abs() > nthresh {
-                count += 1;
-            }
+        if y + 1 < self.height && (frame[(y + 1) * self.width + x] as f32 - self.bg[(y + 1) * self.width + x]).abs() > nthresh {
+            return true;
         }
-        count >= 1
+        false
     }
+}
+
+/// Converts a YUV420p frame (cropped to optional NormRect and aspect-fitted into `out_w x out_h`) to top-down BGRA bytes.
+pub fn yuv420_to_bgra_fitted(
+    yuv: &YuvFrame,
+    crop: Option<NormRect>,
+    out_w: u32,
+    out_h: u32,
+) -> Vec<u8> {
+    let ow = out_w.max(2) as usize;
+    let oh = out_h.max(2) as usize;
+    let mut bgra = vec![20u8; ow * oh * 4];
+    for px in bgra.chunks_exact_mut(4) {
+        px[0] = 20;
+        px[1] = 20;
+        px[2] = 20;
+        px[3] = 255;
+    }
+
+    let sw = yuv.width as usize;
+    let sh = yuv.height as usize;
+    if sw < 2 || sh < 2 || yuv.data.len() < sw * sh + (sw / 2) * (sh / 2) * 2 {
+        return bgra;
+    }
+
+    let (cx, cy, cw, ch) = match crop {
+        Some(r) => {
+            let (px, py, pw, ph) = r.to_pixel_rect(yuv.width, yuv.height);
+            (px as usize, py as usize, pw as usize, ph as usize)
+        }
+        None => (0, 0, sw, sh),
+    };
+
+    // Aspect-preserving fit inside ow x oh
+    let scale = (ow as f32 / cw as f32).min(oh as f32 / ch as f32);
+    let draw_w = ((cw as f32 * scale).round() as usize).clamp(1, ow);
+    let draw_h = ((ch as f32 * scale).round() as usize).clamp(1, oh);
+    let off_x = (ow - draw_w) / 2;
+    let off_y = (oh - draw_h) / 2;
+
+    let y_plane = &yuv.data[..sw * sh];
+    let u_len = (sw / 2) * (sh / 2);
+    let u_plane = &yuv.data[sw * sh..sw * sh + u_len];
+    let v_plane = &yuv.data[sw * sh + u_len..sw * sh + 2 * u_len];
+
+    for dy in 0..draw_h {
+        let sy = cy + (dy * ch) / draw_h;
+        let dst_row = (off_y + dy) * ow;
+        let y_row = sy * sw;
+        let uv_row = (sy / 2) * (sw / 2);
+
+        for dx in 0..draw_w {
+            let sx = cx + (dx * cw) / draw_w;
+            let y_val = y_plane[y_row + sx] as i32;
+            let uv_idx = uv_row + (sx / 2);
+            let u_val = u_plane[uv_idx] as i32 - 128;
+            let v_val = v_plane[uv_idx] as i32 - 128;
+
+            // Standard BT.601/709 integer approximation
+            let c = y_val - 16;
+            let r = ((298 * c + 409 * v_val + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((298 * c - 100 * u_val - 208 * v_val + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((298 * c + 516 * u_val + 128) >> 8).clamp(0, 255) as u8;
+
+            let dst = (dst_row + off_x + dx) * 4;
+            bgra[dst] = b;
+            bgra[dst + 1] = g;
+            bgra[dst + 2] = r;
+            bgra[dst + 3] = 255;
+        }
+    }
+
+    bgra
 }
 
 pub fn list_dshow_video_devices(ffmpeg_path: &str) -> Vec<String> {
@@ -434,7 +500,6 @@ pub fn capture_snapshot_png(
     }
     let timeout_us = (cfg.stream.stream_timeout_seconds.max(3) * 1_000_000).to_string();
     let mut args = vec!["-y".into(), "-hide_banner".into(), "-loglevel".into(), "error".into()];
-    // For snapshot of a video file, don't loop or throttle at -re.
     match cfg.stream.mode {
         SourceMode::VideoFile => {
             let path = cfg.stream.video_file_path.trim();
@@ -474,10 +539,11 @@ pub fn capture_snapshot_png(
 
 pub struct WatcherControl {
     pub paused: Arc<AtomicBool>,
-    pub yield_for_popup: Arc<AtomicBool>,
+    pub yield_for_external: Arc<AtomicBool>,
     pub stop: Arc<AtomicBool>,
     pub reload: Arc<AtomicBool>,
     pub config: Arc<Mutex<Config>>,
+    pub latest_yuv: SharedYuvFrame,
 }
 
 pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thread::JoinHandle<()> {
@@ -485,6 +551,7 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
         let mut backoff_secs = 1u64;
         let mut consecutive_failures = 0u32;
         let mut notified_outage = false;
+        let mut seq_counter = 0u64;
 
         while !ctrl.stop.load(Ordering::Relaxed) {
             if ctrl.paused.load(Ordering::Relaxed) {
@@ -497,8 +564,8 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
                 backoff_secs = 1;
                 continue;
             }
-            if ctrl.yield_for_popup.load(Ordering::Relaxed) {
-                while ctrl.yield_for_popup.load(Ordering::Relaxed)
+            if ctrl.yield_for_external.load(Ordering::Relaxed) {
+                while ctrl.yield_for_external.load(Ordering::Relaxed)
                     && !ctrl.stop.load(Ordering::Relaxed)
                 {
                     thread::sleep(Duration::from_millis(150));
@@ -536,7 +603,7 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
             let notify_after = cfg.stream.reconnect_notify_after.max(1);
 
             let _ = tx.send(WatcherEvent::Status("Connecting to video source...".into()));
-            let (width, height) = match probe_source_resolution(&ffprobe, &cfg, false) {
+            let (raw_w, raw_h) = match probe_source_resolution(&ffprobe, &cfg, false) {
                 Ok(res) => res,
                 Err(e) => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
@@ -555,6 +622,10 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
                 }
             };
 
+            // Ensure even dimensions for YUV420p
+            let width = (raw_w & !1).max(2);
+            let height = (raw_h & !1).max(2);
+
             let input_args = match build_ffmpeg_input_args(&cfg, &timeout_us, false) {
                 Ok(a) => a,
                 Err(e) => {
@@ -565,7 +636,7 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
             };
 
             let fps = cfg.detection.check_fps.clamp(1, 30);
-            let vf = format!("fps={fps},format=gray");
+            let vf = format!("fps={fps},scale={width}:{height},format=yuv420p");
             let mut args = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
             args.extend(input_args);
             args.extend([
@@ -608,18 +679,31 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
             )));
 
             let mut stdout = child.stdout.take().expect("piped stdout");
-            let mut frame = vec![0u8; (width * height) as usize];
+            let y_len = (width * height) as usize;
+            let frame_len = y_len + (y_len / 2);
+            let mut frame = vec![0u8; frame_len];
             let mut detector = MotionDetector::new(width as usize, height as usize, &cfg.detection.zones);
             let mut got_frame = false;
 
             while !ctrl.stop.load(Ordering::Relaxed)
                 && !ctrl.paused.load(Ordering::Relaxed)
-                && !ctrl.yield_for_popup.load(Ordering::Relaxed)
+                && !ctrl.yield_for_external.load(Ordering::Relaxed)
                 && !ctrl.reload.load(Ordering::Relaxed)
             {
                 if stdout.read_exact(&mut frame).is_err() {
                     break;
                 }
+                seq_counter = seq_counter.wrapping_add(1);
+                {
+                    let mut guard = ctrl.latest_yuv.lock().unwrap();
+                    *guard = Some(YuvFrame {
+                        seq: seq_counter,
+                        width,
+                        height,
+                        data: frame.clone(),
+                    });
+                }
+
                 if !got_frame {
                     got_frame = true;
                     consecutive_failures = 0;
@@ -630,7 +714,7 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
                     }
                 }
                 let live_cfg = ctrl.config.lock().unwrap().detection.clone();
-                let outcome = detector.evaluate_frame(&frame, &live_cfg);
+                let outcome = detector.evaluate_frame(&frame[..y_len], &live_cfg);
                 if outcome.triggered {
                     let _ = tx.send(WatcherEvent::Motion {
                         active_zones: outcome.active_zones,
@@ -643,7 +727,7 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
 
             if !ctrl.stop.load(Ordering::Relaxed)
                 && !ctrl.paused.load(Ordering::Relaxed)
-                && !ctrl.yield_for_popup.load(Ordering::Relaxed)
+                && !ctrl.yield_for_external.load(Ordering::Relaxed)
                 && !ctrl.reload.load(Ordering::Relaxed)
             {
                 consecutive_failures = consecutive_failures.saturating_add(1);
@@ -669,7 +753,7 @@ fn wait_or_signal(ctrl: &WatcherControl, duration: Duration) {
         if ctrl.stop.load(Ordering::Relaxed)
             || ctrl.reload.load(Ordering::Relaxed)
             || ctrl.paused.load(Ordering::Relaxed)
-            || ctrl.yield_for_popup.load(Ordering::Relaxed)
+            || ctrl.yield_for_external.load(Ordering::Relaxed)
         {
             break;
         }
@@ -680,6 +764,7 @@ fn wait_or_signal(ctrl: &WatcherControl, duration: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::NormPoint;
 
     fn test_cfg() -> DetectionConfig {
         DetectionConfig {
@@ -689,12 +774,12 @@ mod tests {
             min_consecutive_hits: 2,
             global_flash_threshold: 0.30,
             bg_alpha: 0.05,
-            zones: vec![NormRect {
-                x: 0.1,
-                y: 0.1,
-                w: 0.2,
-                h: 0.2,
-            }],
+            zones: vec![QuadZone::from_points_sanitized([
+                NormPoint::clamped(0.1, 0.1),
+                NormPoint::clamped(0.3, 0.1),
+                NormPoint::clamped(0.3, 0.3),
+                NormPoint::clamped(0.1, 0.3),
+            ])],
         }
     }
 
@@ -706,13 +791,11 @@ mod tests {
         let mut det = MotionDetector::new(w, h, &cfg.zones);
         let dark = vec![40u8; w * h];
 
-        // Init + warmup (9 frames)
         for _ in 0..10 {
             let out = det.evaluate_frame(&dark, &cfg);
             assert!(!out.triggered);
         }
 
-        // Single-frame change inside zone -> should NOT trigger (min_consecutive_hits = 2)
         let mut hand = dark.clone();
         for y in 12..28 {
             for x in 12..28 {
@@ -722,11 +805,9 @@ mod tests {
         let out1 = det.evaluate_frame(&hand, &cfg);
         assert!(!out1.triggered);
 
-        // Next frame returns to normal (like a 1-frame rain streak) -> resets
         let out_reset = det.evaluate_frame(&dark, &cfg);
         assert!(!out_reset.triggered);
 
-        // Two consecutive frames inside zone -> triggers!
         assert!(!det.evaluate_frame(&hand, &cfg).triggered);
         let out2 = det.evaluate_frame(&hand, &cfg);
         assert!(out2.triggered);
@@ -745,7 +826,6 @@ mod tests {
             det.evaluate_frame(&dark, &cfg);
         }
 
-        // Lightning lights up the ENTIRE frame for 3 frames
         let bright = vec![230u8; w * h];
         for _ in 0..3 {
             let out = det.evaluate_frame(&bright, &cfg);

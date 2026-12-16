@@ -4,6 +4,21 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct NormPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl NormPoint {
+    pub fn clamped(x: f32, y: f32) -> Self {
+        Self {
+            x: x.clamp(0.0, 1.0),
+            y: y.clamp(0.0, 1.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct NormRect {
     pub x: f32,
     pub y: f32,
@@ -38,11 +53,75 @@ impl NormRect {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct QuadZone {
+    pub points: [NormPoint; 4],
+}
+
+impl QuadZone {
+    /// Creates a 4-point quadrilateral sorted clockwise around its centroid so it never twists into a bowtie/boomerang.
+    pub fn from_points_sanitized(mut pts: [NormPoint; 4]) -> Self {
+        for p in &mut pts {
+            *p = NormPoint::clamped(p.x, p.y);
+        }
+        let cx = pts.iter().map(|p| p.x).sum::<f32>() * 0.25;
+        let cy = pts.iter().map(|p| p.y).sum::<f32>() * 0.25;
+        pts.sort_by(|a, b| {
+            let ang_a = (a.y - cy).atan2(a.x - cx);
+            let ang_b = (b.y - cy).atan2(b.x - cx);
+            ang_a.partial_cmp(&ang_b).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        Self { points: pts }
+    }
+
+    pub fn sanitize(&mut self) {
+        *self = Self::from_points_sanitized(self.points);
+    }
+
+    pub fn contains_norm(&self, px: f32, py: f32) -> bool {
+        let mut inside = false;
+        let mut j = 3;
+        for i in 0..4 {
+            let xi = self.points[i].x;
+            let yi = self.points[i].y;
+            let xj = self.points[j].x;
+            let yj = self.points[j].y;
+            let intersect = ((yi > py) != (yj > py))
+                && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-12) + xi);
+            if intersect {
+                inside = !inside;
+            }
+            j = i;
+        }
+        inside
+    }
+
+    pub fn translate_clamped(&mut self, mut dx: f32, mut dy: f32) {
+        let min_x = self.points.iter().map(|p| p.x).fold(1.0_f32, f32::min);
+        let max_x = self.points.iter().map(|p| p.x).fold(0.0_f32, f32::max);
+        let min_y = self.points.iter().map(|p| p.y).fold(1.0_f32, f32::min);
+        let max_y = self.points.iter().map(|p| p.y).fold(0.0_f32, f32::max);
+        dx = dx.clamp(-min_x, 1.0 - max_x);
+        dy = dy.clamp(-min_y, 1.0 - max_y);
+        for p in &mut self.points {
+            p.x = (p.x + dx).clamp(0.0, 1.0);
+            p.y = (p.y + dy).clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn bounding_box(&self) -> NormRect {
+        let min_x = self.points.iter().map(|p| p.x).fold(1.0_f32, f32::min);
+        let max_x = self.points.iter().map(|p| p.x).fold(0.0_f32, f32::max);
+        let min_y = self.points.iter().map(|p| p.y).fold(1.0_f32, f32::min);
+        let max_y = self.points.iter().map(|p| p.y).fold(0.0_f32, f32::max);
+        NormRect::normalized(min_x, min_y, max_x, max_y)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct PathsConfig {
     pub ffmpeg_path: String,
-    pub mpv_path: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -109,7 +188,7 @@ pub struct DetectionConfig {
     pub min_consecutive_hits: u32,
     pub global_flash_threshold: f32,
     pub bg_alpha: f32,
-    pub zones: Vec<NormRect>,
+    pub zones: Vec<QuadZone>,
 }
 
 impl Default for DetectionConfig {
@@ -134,14 +213,6 @@ pub struct WindowGeometry {
     pub height: u32,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]
-#[serde(default)]
-pub struct ZoomConfig {
-    pub video_zoom: f64,
-    pub video_pan_x: f64,
-    pub video_pan_y: f64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PopupConfig {
@@ -149,10 +220,8 @@ pub struct PopupConfig {
     pub extend_on_motion: bool,
     pub cooldown_seconds: u64,
     pub click_through: bool,
-    pub hwdec: String,
     pub popup_crop: Option<NormRect>,
     pub geometry: Option<WindowGeometry>,
-    pub zoom: ZoomConfig,
 }
 
 impl Default for PopupConfig {
@@ -162,11 +231,21 @@ impl Default for PopupConfig {
             extend_on_motion: true,
             cooldown_seconds: 2,
             click_through: true,
-            hwdec: "auto".to_string(),
             popup_crop: None,
             geometry: None,
-            zoom: ZoomConfig::default(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    pub scale: f32,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self { scale: 1.15 }
     }
 }
 
@@ -177,6 +256,7 @@ pub struct Config {
     pub stream: StreamConfig,
     pub detection: DetectionConfig,
     pub popup: PopupConfig,
+    pub ui: UiConfig,
 }
 
 impl Config {
@@ -190,9 +270,7 @@ impl Config {
     }
 
     pub fn config_path() -> PathBuf {
-        let cwd_cfg = std::env::current_dir()
-            .ok()
-            .map(|d| d.join("config.toml"));
+        let cwd_cfg = std::env::current_dir().ok().map(|d| d.join("config.toml"));
         let exe_cfg = Self::app_dir().join("config.toml");
 
         if exe_cfg.exists() {
@@ -203,7 +281,6 @@ impl Config {
                 return c.clone();
             }
         }
-        // When running via `cargo run` from project root, prefer project root if Cargo.toml is there.
         if let Ok(cwd) = std::env::current_dir() {
             if cwd.join("Cargo.toml").exists() {
                 return cwd.join("config.toml");
@@ -222,9 +299,6 @@ impl Config {
         let mut cfg = Config::default();
         if let Some(ff) = discover_binary("ffmpeg.exe", &common_ffmpeg_candidates()) {
             cfg.paths.ffmpeg_path = ff;
-        }
-        if let Some(mpv) = discover_binary("mpv.exe", &common_mpv_candidates()) {
-            cfg.paths.mpv_path = mpv;
         }
         let _ = cfg.save_to(&path);
         (cfg, path)
@@ -263,14 +337,6 @@ impl Config {
         }
         discover_binary("ffprobe.exe", &[])
     }
-
-    pub fn resolve_mpv(&self) -> Option<String> {
-        let trimmed = self.paths.mpv_path.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-        discover_binary("mpv.exe", &common_mpv_candidates())
-    }
 }
 
 pub fn file_mtime(path: &Path) -> Option<SystemTime> {
@@ -305,20 +371,6 @@ fn common_ffmpeg_candidates() -> Vec<PathBuf> {
     out
 }
 
-fn common_mpv_candidates() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Ok(pf) = std::env::var("ProgramFiles") {
-        out.push(PathBuf::from(&pf).join(r"mpv\mpv.exe"));
-    }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        out.push(PathBuf::from(&local).join(r"Programs\mpv\mpv.exe"));
-    }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        out.push(PathBuf::from(&profile).join(r"scoop\shims\mpv.exe"));
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +385,18 @@ mod tests {
 
         let (px, py, pw, ph) = r.to_pixel_rect(1920, 1080);
         assert_eq!((px, py, pw, ph), (192, 216, 1536, 648));
+    }
+
+    #[test]
+    fn quad_sanitizes_bowtie_order_and_contains_center() {
+        // Deliberately twisted bowtie order: TL, BR, TR, BL
+        let q = QuadZone::from_points_sanitized([
+            NormPoint::clamped(0.1, 0.1),
+            NormPoint::clamped(0.5, 0.5),
+            NormPoint::clamped(0.5, 0.1),
+            NormPoint::clamped(0.1, 0.5),
+        ]);
+        assert!(q.contains_norm(0.3, 0.3));
+        assert!(!q.contains_norm(0.05, 0.05));
     }
 }

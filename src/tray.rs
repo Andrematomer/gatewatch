@@ -1,7 +1,7 @@
-use crate::config::{file_mtime, Config, SourceMode};
-use crate::detector::{spawn_watcher, WatcherControl, WatcherEvent};
-use crate::mpv::MpvPopup;
+use crate::config::{file_mtime, Config};
+use crate::detector::{spawn_watcher, SharedYuvFrame, WatcherControl, WatcherEvent};
 use crate::startup;
+use crate::viewer::{is_external_webcam_yield_active, ViewerPopup};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
@@ -46,9 +46,10 @@ struct DaemonState {
     cfg_path: PathBuf,
     last_cfg_mtime: Option<SystemTime>,
     ctrl: Arc<WatcherControl>,
+    latest_yuv: SharedYuvFrame,
     rx: Receiver<WatcherEvent>,
     status_text: String,
-    active_popup: Option<MpvPopup>,
+    active_popup: Option<ViewerPopup>,
     cooldown_until: Option<Instant>,
     hwnd: HWND,
 }
@@ -65,12 +66,17 @@ impl DaemonState {
             }
         }
 
-        // 2. Check popup expiry / exit
-        if let Some(mut popup) = self.active_popup.take() {
+        // 2. Honor external webcam yield (when Picker is grabbing snapshot / placing / testing webcam)
+        let ext_yield = is_external_webcam_yield_active();
+        self.ctrl
+            .yield_for_external
+            .store(ext_yield, Ordering::Relaxed);
+
+        // 3. Check popup expiry / exit
+        if let Some(popup) = self.active_popup.take() {
             if popup.is_expired() || !popup.is_alive() {
                 let cd = self.ctrl.config.lock().unwrap().popup.cooldown_seconds;
                 popup.close();
-                self.ctrl.yield_for_popup.store(false, Ordering::Relaxed);
                 if cd > 0 {
                     self.cooldown_until = Some(Instant::now() + Duration::from_secs(cd));
                 }
@@ -80,7 +86,7 @@ impl DaemonState {
             }
         }
 
-        // 3. Drain watcher events
+        // 4. Drain watcher events
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 WatcherEvent::Status(s) => {
@@ -103,12 +109,14 @@ impl DaemonState {
                     show_tray_notification(
                         self.hwnd,
                         "GateWatch — Reconnected",
-                        "Camera stream restored and monitoring resumed.",
+                        "Video source restored and monitoring resumed.",
                         false,
                     );
                 }
                 WatcherEvent::Motion { active_zones } => {
-                    if self.ctrl.paused.load(Ordering::Relaxed) {
+                    if self.ctrl.paused.load(Ordering::Relaxed)
+                        || self.ctrl.yield_for_external.load(Ordering::Relaxed)
+                    {
                         continue;
                     }
                     let cfg = self.ctrl.config.lock().unwrap().clone();
@@ -122,12 +130,7 @@ impl DaemonState {
                             .map(|t| Instant::now() < t)
                             .unwrap_or(false);
                         if !in_cooldown {
-                            if cfg.stream.mode == SourceMode::Webcam {
-                                // Yield webcam device so single-client DirectShow webcams open cleanly in mpv.
-                                self.ctrl.yield_for_popup.store(true, Ordering::Relaxed);
-                                std::thread::sleep(Duration::from_millis(180));
-                            }
-                            match MpvPopup::spawn(&cfg, None) {
+                            match ViewerPopup::spawn(&cfg, Some(Arc::clone(&self.latest_yuv)), None) {
                                 Ok(popup) => {
                                     let zone_label = active_zones
                                         .first()
@@ -138,7 +141,6 @@ impl DaemonState {
                                     self.update_tray_tooltip();
                                 }
                                 Err(e) => {
-                                    self.ctrl.yield_for_popup.store(false, Ordering::Relaxed);
                                     self.status_text = format!("Popup error: {e}");
                                     self.update_tray_tooltip();
                                 }
@@ -183,7 +185,7 @@ impl DaemonState {
             };
 
             let w_status = to_wide(&status_line);
-            let w_picker = to_wide("Open Visual Picker && Settings...");
+            let w_picker = to_wide("Configure (Visual Picker && Settings)...");
             let w_test = to_wide("Test Popup");
             let w_close = to_wide("Close Active Popup");
             let w_pause = to_wide(if paused { "Resume Monitoring" } else { "Pause Monitoring" });
@@ -210,7 +212,15 @@ impl DaemonState {
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             SetForegroundWindow(self.hwnd);
-            TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, self.hwnd, std::ptr::null());
+            TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                std::ptr::null(),
+            );
             PostMessageW(self.hwnd, WM_NULL, 0, 0);
             DestroyMenu(menu);
         }
@@ -252,24 +262,18 @@ unsafe extern "system" fn wnd_proc(
                         if let Some(prev) = st.active_popup.take() {
                             prev.close();
                         }
-                        if cfg.stream.mode == SourceMode::Webcam {
-                            st.ctrl.yield_for_popup.store(true, Ordering::Relaxed);
-                            std::thread::sleep(Duration::from_millis(180));
-                        }
-                        match MpvPopup::spawn(&cfg, Some(cfg.popup.duration_seconds.max(3))) {
-                            Ok(p) => {
-                                st.active_popup = Some(p);
-                                st.update_tray_tooltip();
-                            }
-                            Err(_) => {
-                                st.ctrl.yield_for_popup.store(false, Ordering::Relaxed);
-                            }
+                        if let Ok(p) = ViewerPopup::spawn(
+                            &cfg,
+                            Some(Arc::clone(&st.latest_yuv)),
+                            Some(cfg.popup.duration_seconds.max(3)),
+                        ) {
+                            st.active_popup = Some(p);
+                            st.update_tray_tooltip();
                         }
                     }
                     ID_CLOSE_POPUP => {
                         if let Some(p) = st.active_popup.take() {
                             p.close();
-                            st.ctrl.yield_for_popup.store(false, Ordering::Relaxed);
                             st.update_tray_tooltip();
                         }
                     }
@@ -390,12 +394,14 @@ pub fn run_daemon() -> Result<(), String> {
     let needs_setup = !cfg.stream.is_watcher_configured() || cfg.detection.zones.is_empty();
     let last_cfg_mtime = file_mtime(&cfg_path);
 
+    let latest_yuv: SharedYuvFrame = Arc::new(Mutex::new(None));
     let ctrl = Arc::new(WatcherControl {
         paused: Arc::new(AtomicBool::new(false)),
-        yield_for_popup: Arc::new(AtomicBool::new(false)),
+        yield_for_external: Arc::new(AtomicBool::new(false)),
         stop: Arc::new(AtomicBool::new(false)),
         reload: Arc::new(AtomicBool::new(false)),
         config: Arc::new(Mutex::new(cfg)),
+        latest_yuv: Arc::clone(&latest_yuv),
     });
 
     let (tx, rx) = mpsc::channel();
@@ -443,6 +449,7 @@ pub fn run_daemon() -> Result<(), String> {
             cfg_path,
             last_cfg_mtime,
             ctrl: Arc::clone(&ctrl),
+            latest_yuv,
             rx,
             status_text: "Starting...".into(),
             active_popup: None,

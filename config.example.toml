@@ -1,9 +1,8 @@
-# Copy this file to config.toml or configure everything visually via the Tray -> Visual Zone Picker & Settings.
-# Leave ffmpeg_path / mpv_path empty to auto-discover from PATH or common install directories.
+# Copy this file to config.toml or configure everything visually via the Tray -> Open Visual Picker & Settings.
+# Leave ffmpeg_path empty to auto-discover from PATH or common install directories.
 
 [paths]
 ffmpeg_path = ""
-mpv_path = ""
 
 [stream]
 # Input source mode: "rtsp" | "webcam" | "video_file"
@@ -12,7 +11,7 @@ mode = "rtsp"
 rtsp_sub_url = ""
 # Full-resolution main stream used for the popup window
 rtsp_main_url = ""
-# DirectShow device name when mode = "webcam" (e.g. "HD Pro Webcam C920" or "OBS Virtual Camera")
+# DirectShow device name when mode = "webcam"
 webcam_device = ""
 # Local video file path when mode = "video_file" (loops automatically for offline testing)
 video_file_path = ""
@@ -34,7 +33,7 @@ min_consecutive_hits = 2
 global_flash_threshold = 0.28
 # Background adaptation rate when idle (smaller = adapts slower to lingering objects)
 bg_alpha = 0.04
-# Normalized detection boxes [0.0 .. 1.0]: { x, y, w, h }
+# List of 4-point quadrilateral zones ({ points = [{x, y}, {x, y}, {x, y}, {x, y}] })
 zones = []
 
 [popup]
@@ -46,10 +45,8 @@ extend_on_motion = true
 cooldown_seconds = 2
 # Make popup non-focusable and mouse click-through
 click_through = true
-# Extra mpv arguments if desired
-hwdec = "auto"
 
-# Optional normalized crop box [0.0 .. 1.0] applied via mpv --video-crop
+# Optional normalized crop box [0.0 .. 1.0]
 # popup_crop = { x = 0.2, y = 0.1, w = 0.5, h = 0.7 }
 
 # Saved popup window placement in physical screen pixels (set interactively via Place/Resize Popup)
@@ -59,7 +56,6 @@ hwdec = "auto"
 # width = 640
 # height = 360
 
-[popup.zoom]
-video_zoom = 0.0
-video_pan_x = 0.0
-video_pan_y = 0.0
+[ui]
+# Visual Picker UI zoom factor
+scale = 1.15

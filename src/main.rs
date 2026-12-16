@@ -2,10 +2,10 @@
 
 mod config;
 mod detector;
-mod mpv;
 mod picker;
 mod startup;
 mod tray;
+mod viewer;
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
