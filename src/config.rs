@@ -54,6 +54,80 @@ impl NormRect {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ViewTransform {
+    pub zoom: f32,
+    pub center_x: f32,
+    pub center_y: f32,
+}
+
+impl Default for ViewTransform {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            center_x: 0.5,
+            center_y: 0.5,
+        }
+    }
+}
+
+impl ViewTransform {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn clamp_bounds(&mut self) {
+        self.zoom = self.zoom.clamp(1.0, 12.0);
+        let half = 0.5 / self.zoom;
+        self.center_x = self.center_x.clamp(half, 1.0 - half);
+        self.center_y = self.center_y.clamp(half, 1.0 - half);
+    }
+
+    pub fn crop_rect(&self) -> NormRect {
+        let z = self.zoom.clamp(1.0, 12.0);
+        let span = 1.0 / z;
+        let half = span * 0.5;
+        let cx = self.center_x.clamp(half, 1.0 - half);
+        let cy = self.center_y.clamp(half, 1.0 - half);
+        NormRect {
+            x: (cx - half).clamp(0.0, 1.0 - span),
+            y: (cy - half).clamp(0.0, 1.0 - span),
+            w: span,
+            h: span,
+        }
+    }
+
+    pub fn crop_rect_opt(&self) -> Option<NormRect> {
+        if self.zoom <= 1.005 {
+            None
+        } else {
+            Some(self.crop_rect())
+        }
+    }
+
+    pub fn zoom_around(&mut self, factor: f32, view_u: f32, view_v: f32) {
+        let u = view_u.clamp(0.0, 1.0);
+        let v = view_v.clamp(0.0, 1.0);
+        let old = self.crop_rect();
+        let target_x = old.x + u * old.w;
+        let target_y = old.y + v * old.h;
+
+        self.zoom = (self.zoom * factor).clamp(1.0, 12.0);
+        let new_span = 1.0 / self.zoom;
+        self.center_x = target_x - u * new_span + new_span * 0.5;
+        self.center_y = target_y - v * new_span + new_span * 0.5;
+        self.clamp_bounds();
+    }
+
+    pub fn pan_by_view_delta(&mut self, du: f32, dv: f32) {
+        let span = 1.0 / self.zoom.clamp(1.0, 12.0);
+        self.center_x -= du * span;
+        self.center_y -= dv * span;
+        self.clamp_bounds();
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct QuadZone {
     pub points: [NormPoint; 4],
 }
@@ -141,7 +215,6 @@ pub struct StreamConfig {
     pub rtsp_main_url: String,
     pub webcam_device: String,
     pub video_file_path: String,
-    pub main_resolution: Option<[u32; 2]>,
     pub stream_timeout_seconds: u64,
     pub reconnect_notify_after: u32,
 }
@@ -154,7 +227,6 @@ impl Default for StreamConfig {
             rtsp_main_url: String::new(),
             webcam_device: String::new(),
             video_file_path: String::new(),
-            main_resolution: None,
             stream_timeout_seconds: 10,
             reconnect_notify_after: 3,
         }
@@ -250,8 +322,8 @@ pub struct PopupConfig {
     pub extend_on_motion: bool,
     pub cooldown_seconds: u64,
     pub click_through: bool,
-    pub popup_crop: Option<NormRect>,
     pub geometry: Option<WindowGeometry>,
+    pub view: ViewTransform,
 }
 
 impl Default for PopupConfig {
@@ -261,8 +333,8 @@ impl Default for PopupConfig {
             extend_on_motion: true,
             cooldown_seconds: 2,
             click_through: true,
-            popup_crop: None,
             geometry: None,
+            view: ViewTransform::default(),
         }
     }
 }
@@ -419,7 +491,6 @@ mod tests {
 
     #[test]
     fn quad_sanitizes_bowtie_order_and_contains_center() {
-        // Deliberately twisted bowtie order: TL, BR, TR, BL
         let q = QuadZone::from_points_sanitized([
             NormPoint::clamped(0.1, 0.1),
             NormPoint::clamped(0.5, 0.5),
@@ -439,5 +510,16 @@ zones = [{ x = 0.1, y = 0.2, w = 0.3, h = 0.4 }]
         let cfg: Config = toml::from_str(toml_str).unwrap();
         assert_eq!(cfg.detection.zones.len(), 1);
         assert!(cfg.detection.zones[0].contains_norm(0.25, 0.4));
+    }
+
+    #[test]
+    fn view_transform_zoom_keeps_center_clamped() {
+        let mut vt = ViewTransform::default();
+        vt.zoom_around(2.0, 0.5, 0.5);
+        assert!((vt.zoom - 2.0).abs() < 1e-5);
+        let c = vt.crop_rect();
+        assert!((c.x - 0.25).abs() < 1e-4);
+        assert!((c.y - 0.25).abs() < 1e-4);
+        assert!((c.w - 0.5).abs() < 1e-4);
     }
 }

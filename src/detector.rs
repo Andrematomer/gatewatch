@@ -1,7 +1,6 @@
 use crate::config::{Config, DetectionConfig, NormRect, QuadZone, SourceMode};
 use std::io::Read;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -357,6 +356,10 @@ pub fn build_ffmpeg_input_args(
                 "tcp".into(),
                 "-timeout".into(),
                 timeout_us.to_string(),
+                "-analyzeduration".into(),
+                "500000".into(),
+                "-probesize".into(),
+                "500000".into(),
                 "-fflags".into(),
                 "nobuffer".into(),
                 "-flags".into(),
@@ -419,6 +422,10 @@ pub fn probe_source_resolution(
                 "tcp".into(),
                 "-timeout".into(),
                 timeout_us,
+                "-analyzeduration".into(),
+                "500000".into(),
+                "-probesize".into(),
+                "500000".into(),
                 "-select_streams".into(),
                 "v:0".into(),
                 "-show_entries".into(),
@@ -490,51 +497,174 @@ pub fn probe_source_resolution(
     Ok((w, h))
 }
 
-pub fn capture_snapshot_png(
-    ffmpeg_path: &str,
-    cfg: &Config,
-    out_path: &Path,
-) -> Result<(u32, u32), String> {
-    if let Some(parent) = out_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let timeout_us = (cfg.stream.stream_timeout_seconds.max(3) * 1_000_000).to_string();
-    let mut args = vec!["-y".into(), "-hide_banner".into(), "-loglevel".into(), "error".into()];
-    match cfg.stream.mode {
-        SourceMode::VideoFile => {
-            let path = cfg.stream.video_file_path.trim();
-            if path.is_empty() {
-                return Err("Video file path is empty".into());
+#[derive(Clone)]
+pub struct RgbaFrame {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+pub struct LivePreviewSession {
+    stop: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+    handle: Option<thread::JoinHandle<()>>,
+    pub latest_frame: Arc<Mutex<Option<RgbaFrame>>>,
+    pub status: Arc<Mutex<String>>,
+}
+
+impl LivePreviewSession {
+    pub fn start<F>(cfg: Config, on_frame: F) -> Self
+    where
+        F: Fn() + Send + 'static,
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let latest_frame: Arc<Mutex<Option<RgbaFrame>>> = Arc::new(Mutex::new(None));
+        let status = Arc::new(Mutex::new("Connecting live preview...".to_string()));
+
+        let stop_c = Arc::clone(&stop);
+        let child_c = Arc::clone(&child);
+        let frame_c = Arc::clone(&latest_frame);
+        let status_c = Arc::clone(&status);
+
+        let handle = thread::spawn(move || {
+            let Some(ffmpeg) = cfg.resolve_ffmpeg() else {
+                *status_c.lock().unwrap() = "ffmpeg.exe not found.".into();
+                on_frame();
+                return;
+            };
+            let Some(ffprobe) = cfg.resolve_ffprobe() else {
+                *status_c.lock().unwrap() = "ffprobe.exe not found.".into();
+                on_frame();
+                return;
+            };
+
+            let use_webcam_yield = cfg.stream.mode == SourceMode::Webcam;
+            if use_webcam_yield {
+                crate::viewer::set_external_webcam_yield(true);
+                thread::sleep(Duration::from_millis(240));
             }
-            args.extend(["-i".into(), path.to_string()]);
-        }
-        _ => {
-            args.extend(build_ffmpeg_input_args(cfg, &timeout_us, true)?);
+
+            let prefer_main = cfg.stream.mode == SourceMode::Rtsp
+                && !cfg.stream.rtsp_main_url.trim().is_empty();
+            let (raw_w, raw_h) = match probe_source_resolution(&ffprobe, &cfg, prefer_main) {
+                Ok(res) => res,
+                Err(e) => {
+                    *status_c.lock().unwrap() = format!("Preview probe failed: {e}");
+                    if use_webcam_yield {
+                        crate::viewer::set_external_webcam_yield(false);
+                    }
+                    on_frame();
+                    return;
+                }
+            };
+
+            // Cap preview texture width at 1280px so live Zone Editor drawing stays crisp and super responsive.
+            let (w, h) = if raw_w > 1280 {
+                let nh = ((raw_h as f32 * (1280.0 / raw_w as f32)).round() as u32) & !1;
+                (1280u32, nh.max(2))
+            } else {
+                ((raw_w & !1).max(2), (raw_h & !1).max(2))
+            };
+
+            let timeout_us = (cfg.stream.stream_timeout_seconds.max(3) * 1_000_000).to_string();
+            let Ok(input_args) = build_ffmpeg_input_args(&cfg, &timeout_us, prefer_main) else {
+                *status_c.lock().unwrap() = "Input source is not configured.".into();
+                if use_webcam_yield {
+                    crate::viewer::set_external_webcam_yield(false);
+                }
+                on_frame();
+                return;
+            };
+
+            let mut args = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+            args.extend(input_args);
+            args.extend([
+                "-vf".into(),
+                format!("fps=15,scale={w}:{h},format=rgba"),
+                "-f".into(),
+                "rawvideo".into(),
+                "pipe:1".into(),
+            ]);
+
+            let spawned = Command::new(&ffmpeg)
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(&args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn();
+
+            let Ok(mut proc_child) = spawned else {
+                *status_c.lock().unwrap() = "Failed launching ffmpeg for preview.".into();
+                if use_webcam_yield {
+                    crate::viewer::set_external_webcam_yield(false);
+                }
+                on_frame();
+                return;
+            };
+
+            let mut stdout = proc_child.stdout.take().expect("piped stdout");
+            *child_c.lock().unwrap() = Some(proc_child);
+
+            let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+            let mut seq = 0u64;
+            while !stop_c.load(Ordering::Relaxed) {
+                if stdout.read_exact(&mut buf).is_err() {
+                    break;
+                }
+                seq += 1;
+                if seq == 1 {
+                    *status_c.lock().unwrap() = format!("Live ({raw_w}x{raw_h})");
+                }
+                *frame_c.lock().unwrap() = Some(RgbaFrame {
+                    seq,
+                    width: w,
+                    height: h,
+                    rgba: buf.clone(),
+                });
+                on_frame();
+            }
+
+            if let Some(mut ch) = child_c.lock().unwrap().take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+            if use_webcam_yield {
+                crate::viewer::set_external_webcam_yield(false);
+            }
+        });
+
+        Self {
+            stop,
+            child,
+            handle: Some(handle),
+            latest_frame,
+            status,
         }
     }
-    args.extend([
-        "-frames:v".into(),
-        "1".into(),
-        "-update".into(),
-        "1".into(),
-        out_path.to_str().unwrap_or("snapshot.png").to_string(),
-    ]);
 
-    let out = Command::new(ffmpeg_path)
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(&args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("Failed launching ffmpeg for snapshot: {e}"))?;
-
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("Snapshot failed: {}", err.trim()));
+    pub fn stop(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(mut ch) = self.child.lock().unwrap().take() {
+            let _ = ch.kill();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
     }
+}
 
-    let img = image::open(out_path).map_err(|e| format!("Invalid snapshot image: {e}"))?;
-    Ok((img.width(), img.height()))
+impl Drop for LivePreviewSession {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(mut ch) = self.child.lock().unwrap().take() {
+            let _ = ch.kill();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 pub struct WatcherControl {
