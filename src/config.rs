@@ -188,7 +188,37 @@ pub struct DetectionConfig {
     pub min_consecutive_hits: u32,
     pub global_flash_threshold: f32,
     pub bg_alpha: f32,
+    #[serde(deserialize_with = "deserialize_zones")]
     pub zones: Vec<QuadZone>,
+}
+
+fn deserialize_zones<'de, D>(deserializer: D) -> Result<Vec<QuadZone>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ZoneCompat {
+        Quad(QuadZone),
+        Rect(NormRect),
+    }
+
+    let items = Vec::<ZoneCompat>::deserialize(deserializer)?;
+    Ok(items
+        .into_iter()
+        .map(|item| match item {
+            ZoneCompat::Quad(mut q) => {
+                q.sanitize();
+                q
+            }
+            ZoneCompat::Rect(r) => QuadZone::from_points_sanitized([
+                NormPoint::clamped(r.x, r.y),
+                NormPoint::clamped(r.x + r.w, r.y),
+                NormPoint::clamped(r.x + r.w, r.y + r.h),
+                NormPoint::clamped(r.x, r.y + r.h),
+            ]),
+        })
+        .collect())
 }
 
 impl Default for DetectionConfig {
@@ -398,5 +428,16 @@ mod tests {
         ]);
         assert!(q.contains_norm(0.3, 0.3));
         assert!(!q.contains_norm(0.05, 0.05));
+    }
+
+    #[test]
+    fn migrates_legacy_rect_zones_from_toml() {
+        let toml_str = r#"
+[detection]
+zones = [{ x = 0.1, y = 0.2, w = 0.3, h = 0.4 }]
+"#;
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.detection.zones.len(), 1);
+        assert!(cfg.detection.zones[0].contains_norm(0.25, 0.4));
     }
 }
