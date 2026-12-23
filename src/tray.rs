@@ -125,12 +125,18 @@ impl DaemonState {
                             popup.extend(cfg.popup.duration_seconds);
                         }
                     } else {
+                        // Always read freshest config.toml right before spawning a motion popup.
+                        let fresh_cfg = Config::load_from(&self.cfg_path).unwrap_or(cfg);
                         let in_cooldown = self
                             .cooldown_until
                             .map(|t| Instant::now() < t)
                             .unwrap_or(false);
                         if !in_cooldown {
-                            match ViewerPopup::spawn(&cfg, Some(Arc::clone(&self.latest_yuv)), None) {
+                            match ViewerPopup::spawn(
+                                &fresh_cfg,
+                                Some(Arc::clone(&self.latest_yuv)),
+                                None,
+                            ) {
                                 Ok(popup) => {
                                     let zone_label = active_zones
                                         .first()

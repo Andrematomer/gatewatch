@@ -347,7 +347,7 @@ pub struct UiConfig {
 
 impl Default for UiConfig {
     fn default() -> Self {
-        Self { scale: 1.15 }
+        Self { scale: 1.0 }
     }
 }
 

@@ -15,9 +15,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, ScreenToClient, SetStretchBltMode,
-    StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, PAINTSTRUCT,
-    SRCCOPY,
+    BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+    InvalidateRect, ScreenToClient, SetBkMode, SetStretchBltMode, SetTextColor, StretchDIBits,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE,
+    DT_VCENTER, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
@@ -87,6 +88,7 @@ struct PlacementNavState {
 struct ViewerShared {
     frame: Mutex<FrameBuffer>,
     nav: Mutex<PlacementNavState>,
+    status_text: Mutex<String>,
     children: Mutex<Vec<Child>>,
     hwnd: AtomicIsize,
     alive: AtomicBool,
@@ -118,11 +120,22 @@ impl ViewerShared {
                 anchor_u: 0.5,
                 anchor_v: 0.5,
             }),
+            status_text: Mutex::new("Connecting to stream...".to_string()),
             children: Mutex::new(Vec::new()),
             hwnd: AtomicIsize::new(0),
             alive: AtomicBool::new(true),
             stop: AtomicBool::new(false),
         })
+    }
+
+    fn set_status(&self, text: impl Into<String>) {
+        *self.status_text.lock().unwrap() = text.into();
+        let hwnd = self.hwnd.load(Ordering::Relaxed);
+        if hwnd != 0 {
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_APP_NEW_FRAME, 0, 0);
+            }
+        }
     }
 
     fn register_child(&self, child: Child) {
@@ -430,25 +443,76 @@ unsafe extern "system" fn viewer_wnd_proc(
                 let dst_h = (client.bottom - client.top).max(1) as u32;
 
                 // In interactive Placement mode, render live from source_yuv + current ViewTransform crop.
-                let interactive_bgra = {
+                let (is_interactive, current_zoom, interactive_bgra) = {
                     let nav = shared.nav.lock().unwrap();
-                    if nav.interactive {
+                    let bgra = if nav.interactive {
                         nav.source_yuv
                             .as_ref()
                             .map(|yuv| yuv420_to_bgra_fitted(yuv, nav.view.crop_rect_opt(), dst_w, dst_h))
                     } else {
                         None
-                    }
+                    };
+                    (nav.interactive, nav.view.zoom, bgra)
                 };
 
+                let mut drew_video = false;
                 if let Some(bgra) = interactive_bgra {
                     blit_top_down_bgra(hdc, dst_w, dst_h, dst_w, dst_h, &bgra);
-                } else {
+                    drew_video = true;
+                } else if !is_interactive {
                     let guard = shared.frame.lock().unwrap();
                     let expected = (guard.width as usize) * (guard.height as usize) * 4;
                     if guard.width > 0 && guard.height > 0 && guard.bgra.len() == expected {
                         blit_top_down_bgra(hdc, dst_w, dst_h, guard.width, guard.height, &guard.bgra);
+                        drew_video = true;
                     }
+                }
+
+                if !drew_video {
+                    let bg_brush = CreateSolidBrush(0x0018_1818);
+                    FillRect(hdc, &client, bg_brush);
+                    DeleteObject(bg_brush as _);
+
+                    let msg = shared.status_text.lock().unwrap().clone();
+                    let mut wmsg = to_wide(&msg);
+                    SetBkMode(hdc, TRANSPARENT as i32);
+                    SetTextColor(hdc, 0x00F0_F0F0);
+                    let mut tr = client;
+                    DrawTextW(
+                        hdc,
+                        wmsg.as_mut_ptr(),
+                        -1,
+                        &mut tr,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                }
+
+                // Draw clean bottom control bar in interactive Placement mode.
+                if is_interactive && (client.bottom - client.top) >= 80 {
+                    let bar_h = 28;
+                    let mut bar = RECT {
+                        left: client.left,
+                        top: client.bottom - bar_h,
+                        right: client.right,
+                        bottom: client.bottom,
+                    };
+                    let bar_brush = CreateSolidBrush(0x0024_1F1C);
+                    FillRect(hdc, &bar, bar_brush);
+                    DeleteObject(bar_brush as _);
+
+                    let hint = format!(
+                        "Drag/Resize Window  |  Scroll or Ctrl+Mid-Drag: Zoom  |  Mid-Drag: Pan  |  F: Reset Zoom  ({current_zoom:.2}x)"
+                    );
+                    let mut whint = to_wide(&hint);
+                    SetBkMode(hdc, TRANSPARENT as i32);
+                    SetTextColor(hdc, 0x00FA_E5D5);
+                    DrawTextW(
+                        hdc,
+                        whint.as_mut_ptr(),
+                        -1,
+                        &mut bar,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
                 }
             }
             EndPaint(hwnd, &ps);
@@ -657,7 +721,9 @@ fn spawn_popup_lod_and_hd_feeder(
         let hd_active = Arc::new(AtomicBool::new(false));
         let crop = cfg.popup.view.crop_rect_opt();
 
-        // 1A. If daemon provided live SharedYuvFrame, pump it immediately until HD takes over (or continuously for Webcam).
+        // 1. If daemon provided live SharedYuvFrame, pump it immediately until HD takes over (or continuously for Webcam).
+        //    In standalone Test Popup (latest_yuv == None), do NOT open a duplicate sub-stream alongside the daemon
+        //    to avoid hitting the IP camera's concurrent RTSP connection limit.
         let lod_handle = if let Some(ref yuv_src) = latest_yuv {
             let shared_lod = Arc::clone(&shared);
             let hd_flag = Arc::clone(&hd_active);
@@ -684,45 +750,6 @@ fn spawn_popup_lod_and_hd_feeder(
                         shared_lod.push_bgra_frame(w, h, bgra);
                     }
                     thread::sleep(Duration::from_millis(20));
-                }
-            }))
-        } else if cfg.stream.mode == SourceMode::Rtsp && !cfg.stream.rtsp_sub_url.trim().is_empty() {
-            // 1B. Standalone Test Popup (no daemon SharedYuvFrame): open fast sub-stream LOD first!
-            let shared_lod = Arc::clone(&shared);
-            let hd_flag = Arc::clone(&hd_active);
-            let cfg_lod = cfg.clone();
-            Some(thread::spawn(move || {
-                if let Some(ffmpeg) = cfg_lod.resolve_ffmpeg() {
-                    let timeout_us =
-                        (cfg_lod.stream.stream_timeout_seconds.max(3) * 1_000_000).to_string();
-                    if let Ok(input_args) = build_ffmpeg_input_args(&cfg_lod, &timeout_us, false) {
-                        let vf = build_ffmpeg_view_filter(cfg_lod.popup.view, w, h);
-                        let mut args = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
-                        args.extend(input_args);
-                        args.extend(["-vf".into(), vf, "-f".into(), "rawvideo".into(), "pipe:1".into()]);
-                        if let Ok(mut child) = Command::new(&ffmpeg)
-                            .creation_flags(CREATE_NO_WINDOW)
-                            .args(&args)
-                            .stdout(Stdio::piped())
-                            .stderr(Stdio::null())
-                            .spawn()
-                        {
-                            let mut stdout = child.stdout.take().expect("piped stdout");
-                            shared_lod.register_child(child);
-                            let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
-                            while !shared_lod.stop.load(Ordering::Relaxed)
-                                && shared_lod.alive.load(Ordering::Relaxed)
-                                && !hd_flag.load(Ordering::Relaxed)
-                            {
-                                if stdout.read_exact(&mut buf).is_err() {
-                                    break;
-                                }
-                                if !hd_flag.load(Ordering::Relaxed) {
-                                    shared_lod.push_bgra_frame(w, h, buf.clone());
-                                }
-                            }
-                        }
-                    }
                 }
             }))
         } else {
@@ -783,18 +810,38 @@ fn spawn_popup_lod_and_hd_feeder(
 fn spawn_placement_yuv_feeder(shared: Arc<ViewerShared>, cfg: Config) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let Some(ffmpeg) = cfg.resolve_ffmpeg() else {
+            shared.set_status("ffmpeg.exe not found — check FFmpeg tab.");
             return;
         };
         let Some(ffprobe) = cfg.resolve_ffprobe() else {
+            shared.set_status("ffprobe.exe not found alongside ffmpeg.exe.");
             return;
         };
 
-        // For placement window, use fast sub-stream on RTSP so it opens rapidly while keeping exact aspect ratio.
-        let prefer_main = cfg.stream.mode != SourceMode::Rtsp
+        shared.set_status("Probing stream resolution...");
+        // Try sub-stream first on RTSP for speed, then fall back cleanly to main stream if sub fails.
+        let mut prefer_main = cfg.stream.mode != SourceMode::Rtsp
             || cfg.stream.rtsp_sub_url.trim().is_empty();
-        let Ok((raw_w, raw_h)) = probe_source_resolution(&ffprobe, &cfg, prefer_main) else {
-            return;
+        let probe_res = match probe_source_resolution(&ffprobe, &cfg, prefer_main) {
+            Ok(res) => Ok(res),
+            Err(first_err) => {
+                if !prefer_main && !cfg.stream.rtsp_main_url.trim().is_empty() {
+                    prefer_main = true;
+                    shared.set_status("Sub-stream probe failed — trying main stream...");
+                    probe_source_resolution(&ffprobe, &cfg, true)
+                } else {
+                    Err(first_err)
+                }
+            }
         };
+        let (raw_w, raw_h) = match probe_res {
+            Ok(res) => res,
+            Err(e) => {
+                shared.set_status(format!("Stream error: {e}"));
+                return;
+            }
+        };
+
         let (w, h) = if raw_w > 1280 {
             let nh = ((raw_h as f32 * (1280.0 / raw_w as f32)).round() as u32) & !1;
             (1280u32, nh.max(2))
@@ -803,10 +850,15 @@ fn spawn_placement_yuv_feeder(shared: Arc<ViewerShared>, cfg: Config) -> thread:
         };
 
         let timeout_us = (cfg.stream.stream_timeout_seconds.max(3) * 1_000_000).to_string();
-        let Ok(input_args) = build_ffmpeg_input_args(&cfg, &timeout_us, prefer_main) else {
-            return;
+        let input_args = match build_ffmpeg_input_args(&cfg, &timeout_us, prefer_main) {
+            Ok(a) => a,
+            Err(e) => {
+                shared.set_status(e);
+                return;
+            }
         };
 
+        shared.set_status("Starting live preview...");
         let mut args = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
         args.extend(input_args);
         args.extend([
@@ -817,30 +869,38 @@ fn spawn_placement_yuv_feeder(shared: Arc<ViewerShared>, cfg: Config) -> thread:
             "pipe:1".into(),
         ]);
 
-        if let Ok(mut child) = Command::new(&ffmpeg)
+        match Command::new(&ffmpeg)
             .creation_flags(CREATE_NO_WINDOW)
             .args(&args)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
         {
-            let mut stdout = child.stdout.take().expect("piped stdout");
-            shared.register_child(child);
-            let y_len = (w as usize) * (h as usize);
-            let frame_len = y_len + y_len / 2;
-            let mut buf = vec![0u8; frame_len];
-            let mut seq = 0u64;
-            while !shared.stop.load(Ordering::Relaxed) && shared.alive.load(Ordering::Relaxed) {
-                if stdout.read_exact(&mut buf).is_err() {
-                    break;
+            Ok(mut child) => {
+                let mut stdout = child.stdout.take().expect("piped stdout");
+                shared.register_child(child);
+                let y_len = (w as usize) * (h as usize);
+                let frame_len = y_len + y_len / 2;
+                let mut buf = vec![0u8; frame_len];
+                let mut seq = 0u64;
+                while !shared.stop.load(Ordering::Relaxed) && shared.alive.load(Ordering::Relaxed) {
+                    if stdout.read_exact(&mut buf).is_err() {
+                        if !shared.stop.load(Ordering::Relaxed) {
+                            shared.set_status("Stream disconnected.");
+                        }
+                        break;
+                    }
+                    seq += 1;
+                    shared.push_placement_yuv(YuvFrame {
+                        seq,
+                        width: w,
+                        height: h,
+                        data: buf.clone(),
+                    });
                 }
-                seq += 1;
-                shared.push_placement_yuv(YuvFrame {
-                    seq,
-                    width: w,
-                    height: h,
-                    data: buf.clone(),
-                });
+            }
+            Err(e) => {
+                shared.set_status(format!("Failed launching ffmpeg: {e}"));
             }
         }
         shared.kill_all_children();
