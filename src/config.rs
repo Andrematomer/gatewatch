@@ -97,14 +97,6 @@ impl ViewTransform {
         }
     }
 
-    pub fn crop_rect_opt(&self) -> Option<NormRect> {
-        if self.zoom <= 1.005 {
-            None
-        } else {
-            Some(self.crop_rect())
-        }
-    }
-
     pub fn zoom_around(&mut self, factor: f32, view_u: f32, view_v: f32) {
         let u = view_u.clamp(0.0, 1.0);
         let v = view_v.clamp(0.0, 1.0);
@@ -124,6 +116,77 @@ impl ViewTransform {
         self.center_x -= du * span;
         self.center_y -= dv * span;
         self.clamp_bounds();
+    }
+
+    /// Computes normalized crop rect that fills `dst_w x dst_h` completely (zero black bars) at current zoom/center.
+    pub fn cover_crop_rect(&self, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> NormRect {
+        let sw = src_w.max(1) as f32;
+        let sh = src_h.max(1) as f32;
+        let dw = dst_w.max(1) as f32;
+        let dh = dst_h.max(1) as f32;
+        let src_ar = sw / sh;
+        let dst_ar = dw / dh;
+
+        let (base_w, base_h) = if src_ar > dst_ar {
+            (dst_ar / src_ar, 1.0_f32)
+        } else {
+            (1.0_f32, src_ar / dst_ar)
+        };
+
+        let z = self.zoom.clamp(1.0, 12.0);
+        let cw = (base_w / z).clamp(0.05, 1.0);
+        let ch = (base_h / z).clamp(0.05, 1.0);
+        let cx = self.center_x.clamp(cw * 0.5, 1.0 - cw * 0.5);
+        let cy = self.center_y.clamp(ch * 0.5, 1.0 - ch * 0.5);
+        NormRect {
+            x: (cx - cw * 0.5).clamp(0.0, 1.0 - cw),
+            y: (cy - ch * 0.5).clamp(0.0, 1.0 - ch),
+            w: cw,
+            h: ch,
+        }
+    }
+
+    pub fn zoom_around_cover(
+        &mut self,
+        factor: f32,
+        view_u: f32,
+        view_v: f32,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) {
+        let u = view_u.clamp(0.0, 1.0);
+        let v = view_v.clamp(0.0, 1.0);
+        let old = self.cover_crop_rect(src_w, src_h, dst_w, dst_h);
+        let target_x = old.x + u * old.w;
+        let target_y = old.y + v * old.h;
+
+        self.zoom = (self.zoom * factor).clamp(1.0, 12.0);
+        let new_dummy = self.cover_crop_rect(src_w, src_h, dst_w, dst_h);
+        self.center_x = target_x - u * new_dummy.w + new_dummy.w * 0.5;
+        self.center_y = target_y - v * new_dummy.h + new_dummy.h * 0.5;
+        // Clamp against cover bounds
+        let final_r = self.cover_crop_rect(src_w, src_h, dst_w, dst_h);
+        self.center_x = final_r.x + final_r.w * 0.5;
+        self.center_y = final_r.y + final_r.h * 0.5;
+    }
+
+    pub fn pan_by_cover_delta(
+        &mut self,
+        du: f32,
+        dv: f32,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) {
+        let cur = self.cover_crop_rect(src_w, src_h, dst_w, dst_h);
+        self.center_x -= du * cur.w;
+        self.center_y -= dv * cur.h;
+        let final_r = self.cover_crop_rect(src_w, src_h, dst_w, dst_h);
+        self.center_x = final_r.x + final_r.w * 0.5;
+        self.center_y = final_r.y + final_r.h * 0.5;
     }
 }
 
@@ -207,10 +270,37 @@ pub enum SourceMode {
     VideoFile,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RtspMode {
+    #[default]
+    DualLod,
+    SingleMain,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RtspTransport {
+    #[default]
+    Udp,
+    Tcp,
+}
+
+impl RtspTransport {
+    pub fn as_ffmpeg_arg(self) -> &'static str {
+        match self {
+            RtspTransport::Udp => "udp",
+            RtspTransport::Tcp => "tcp",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StreamConfig {
     pub mode: SourceMode,
+    pub rtsp_mode: RtspMode,
+    pub rtsp_transport: RtspTransport,
     pub rtsp_sub_url: String,
     pub rtsp_main_url: String,
     pub webcam_device: String,
@@ -223,6 +313,8 @@ impl Default for StreamConfig {
     fn default() -> Self {
         Self {
             mode: SourceMode::Rtsp,
+            rtsp_mode: RtspMode::DualLod,
+            rtsp_transport: RtspTransport::Udp,
             rtsp_sub_url: String::new(),
             rtsp_main_url: String::new(),
             webcam_device: String::new(),
@@ -236,7 +328,10 @@ impl Default for StreamConfig {
 impl StreamConfig {
     pub fn is_watcher_configured(&self) -> bool {
         match self.mode {
-            SourceMode::Rtsp => !self.rtsp_sub_url.trim().is_empty(),
+            SourceMode::Rtsp => match self.rtsp_mode {
+                RtspMode::DualLod => !self.rtsp_sub_url.trim().is_empty(),
+                RtspMode::SingleMain => !self.rtsp_main_url.trim().is_empty(),
+            },
             SourceMode::Webcam => !self.webcam_device.trim().is_empty(),
             SourceMode::VideoFile => !self.video_file_path.trim().is_empty(),
         }
@@ -315,6 +410,15 @@ pub struct WindowGeometry {
     pub height: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RatioGeometry {
+    pub monitor_device: String,
+    pub rel_x: f32,
+    pub rel_y: f32,
+    pub rel_w: f32,
+    pub rel_h: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PopupConfig {
@@ -322,7 +426,9 @@ pub struct PopupConfig {
     pub extend_on_motion: bool,
     pub cooldown_seconds: u64,
     pub click_through: bool,
+    pub fade_enabled: bool,
     pub geometry: Option<WindowGeometry>,
+    pub ratio_geometry: Option<RatioGeometry>,
     pub view: ViewTransform,
 }
 
@@ -333,7 +439,9 @@ impl Default for PopupConfig {
             extend_on_motion: true,
             cooldown_seconds: 2,
             click_through: true,
+            fade_enabled: true,
             geometry: None,
+            ratio_geometry: None,
             view: ViewTransform::default(),
         }
     }
@@ -521,5 +629,15 @@ zones = [{ x = 0.1, y = 0.2, w = 0.3, h = 0.4 }]
         assert!((c.x - 0.25).abs() < 1e-4);
         assert!((c.y - 0.25).abs() < 1e-4);
         assert!((c.w - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cover_crop_fills_square_window_without_black_bars() {
+        let vt = ViewTransform::default();
+        let c = vt.cover_crop_rect(1920, 1080, 500, 500);
+        // 16:9 inside 1:1 should use full height and crop horizontal sides to 9/16
+        assert!((c.h - 1.0).abs() < 1e-4);
+        assert!((c.w - (1080.0 / 1920.0)).abs() < 1e-3);
+        assert!((c.x - (1.0 - c.w) * 0.5).abs() < 1e-3);
     }
 }

@@ -1,5 +1,6 @@
-use crate::config::{Config, NormPoint, QuadZone, SourceMode, ViewTransform};
+use crate::config::{Config, NormPoint, QuadZone, RtspMode, RtspTransport, SourceMode, ViewTransform};
 use crate::detector::{list_dshow_video_devices, LivePreviewSession};
+use crate::shm::ShmReader;
 use crate::startup;
 use crate::viewer::{set_external_webcam_yield, ViewerPlacementSession, ViewerPopup};
 use eframe::egui;
@@ -491,7 +492,11 @@ impl eframe::App for PickerApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if self.active_tab == SettingsTab::Zones {
-                        if ui.button("Fit (F)").clicked() {
+                        if ui
+                            .button("Fit (F)")
+                            .on_hover_text("Reset zoom and center the live view")
+                            .clicked()
+                        {
                             self.editor_view.reset();
                         }
                         let pause_lbl = if self.preview_paused {
@@ -499,7 +504,11 @@ impl eframe::App for PickerApp {
                         } else {
                             "Pause Frame"
                         };
-                        if ui.button(pause_lbl).clicked() {
+                        if ui
+                            .button(pause_lbl)
+                            .on_hover_text("Freeze or resume the live preview frame while placing pins")
+                            .clicked()
+                        {
                             self.preview_paused = !self.preview_paused;
                         }
                         if !self.pending_points.is_empty() {
@@ -514,20 +523,6 @@ impl eframe::App for PickerApp {
                         {
                             self.delete_selected_zone();
                         }
-                        ui.separator();
-                        let stream_status = self
-                            .preview_session
-                            .as_ref()
-                            .map(|s| s.status.lock().unwrap().clone())
-                            .unwrap_or_else(|| "Idle".into());
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{stream_status} | {:.2}x | {} zone(s)",
-                                self.editor_view.zoom,
-                                self.cfg.detection.zones.len()
-                            ))
-                            .color(egui::Color32::from_rgb(190, 205, 225)),
-                        );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(accent_btn("Save & Close")).clicked() {
@@ -539,6 +534,16 @@ impl eframe::App for PickerApp {
                         }
                     });
                 });
+                if self.active_tab == SettingsTab::Zones {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Scroll or Ctrl+Mid-Drag: Zoom   |   Mid-Drag: Pan   |   F: Fit   |   Tap 4 corners to add zone   |   Click zone to select & edit pins",
+                        )
+                        .small()
+                        .color(egui::Color32::from_rgb(190, 205, 225)),
+                    );
+                }
             });
 
         egui::CentralPanel::default()
@@ -926,31 +931,39 @@ impl PickerApp {
         ui: &mut egui::Ui,
         accent_btn: impl Fn(&str) -> egui::Button<'static>,
     ) {
-        if let Some(g) = self.cfg.popup.geometry {
+        if let Some(ref rg) = self.cfg.popup.ratio_geometry {
             ui.label(format!(
-                "Window Geometry: {} x {} at ({}, {})",
+                "Window Placement: {:.0}% × {:.0}% at ({:.0}%, {:.0}%) on {}",
+                rg.rel_w * 100.0,
+                rg.rel_h * 100.0,
+                rg.rel_x * 100.0,
+                rg.rel_y * 100.0,
+                rg.monitor_device
+            ))
+            .on_hover_text(
+                "Saved as a percentage of your monitor resolution so it stays in the same corner when switching between 4K and 1080p.",
+            );
+        } else if let Some(g) = self.cfg.popup.geometry {
+            ui.label(format!(
+                "Window Placement: {} × {} at ({}, {})",
                 g.width, g.height, g.x, g.y
             ));
         } else {
-            ui.label("Window Geometry: Default 640 x 360 at (40, 40)");
+            ui.label("Window Placement: Default 640 × 360 at (40, 40)");
         }
-        ui.horizontal(|ui| {
-            ui.label(format!(
-                "View Zoom: {:.2}x (center {:.0}%, {:.0}%)",
-                self.cfg.popup.view.zoom,
-                self.cfg.popup.view.center_x * 100.0,
-                self.cfg.popup.view.center_y * 100.0
-            ));
-            if self.cfg.popup.view.zoom > 1.005 && ui.button("Reset Zoom").clicked() {
-                self.cfg.popup.view.reset();
-                self.flash_title(ctx, "View zoom reset");
-            }
-        });
+        ui.label(format!(
+            "View Zoom: {:.2}x (press F inside Place / Resize Popup to reset)",
+            self.cfg.popup.view.zoom
+        ));
 
         ui.add_space(6.0);
         if self.placement.is_none() {
             ui.horizontal(|ui| {
-                if ui.button("Place / Resize Popup").clicked() {
+                if ui
+                    .button("Place / Resize Popup")
+                    .on_hover_text("Open a draggable/resizable live window where you can also zoom and pan (Scroll, Ctrl+Mid-Drag, Mid-Drag, F to reset)")
+                    .clicked()
+                {
                     match ViewerPlacementSession::start(&self.cfg) {
                         Ok(sess) => {
                             self.placement = Some(sess);
@@ -960,8 +973,13 @@ impl PickerApp {
                     }
                 }
                 if self.test_popup.is_none() {
-                    if ui.button("Test Popup").clicked() {
-                        let use_yield = self.cfg.stream.mode == SourceMode::Webcam;
+                    if ui
+                        .button("Test Popup")
+                        .on_hover_text("Preview the actual borderless, click-through popup using your saved placement and zoom")
+                        .clicked()
+                    {
+                        let has_shm = ShmReader::open().is_some();
+                        let use_yield = self.cfg.stream.mode == SourceMode::Webcam && !has_shm;
                         if use_yield {
                             set_external_webcam_yield(true);
                             thread::sleep(Duration::from_millis(240));
@@ -999,8 +1017,9 @@ impl PickerApp {
                 if ui.add(accent_btn("Save Placement")).clicked() {
                     if let Some(sess) = self.placement.take() {
                         match sess.capture_and_close() {
-                            Ok((geom, view)) => {
+                            Ok((geom, ratio, view)) => {
                                 self.cfg.popup.geometry = Some(geom);
+                                self.cfg.popup.ratio_geometry = ratio;
                                 self.cfg.popup.view = view;
                                 self.flash_title(ctx, "Placement saved");
                             }
@@ -1017,22 +1036,35 @@ impl PickerApp {
             });
         }
 
+        ui.add_space(12.0);
+        egui::Grid::new("popup_grid")
+            .num_columns(2)
+            .spacing([18.0, 10.0])
+            .show(ui, |ui| {
+                ui.label("Auto-close (sec)")
+                    .on_hover_text("How long the popup window stays visible after motion triggers");
+                ui.add(egui::DragValue::new(&mut self.cfg.popup.duration_seconds).range(1..=300));
+                ui.end_row();
+
+                ui.label("Cooldown (sec)")
+                    .on_hover_text("Quiet ignore period after the popup closes before motion can trigger a new popup");
+                ui.add(egui::DragValue::new(&mut self.cfg.popup.cooldown_seconds).range(0..=60));
+                ui.end_row();
+            });
+
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label("Auto-close (sec):");
-            ui.add(egui::DragValue::new(&mut self.cfg.popup.duration_seconds).range(1..=300));
-            ui.add_space(16.0);
-            ui.label("Cooldown (sec):");
-            ui.add(egui::DragValue::new(&mut self.cfg.popup.cooldown_seconds).range(0..=60));
-        });
         ui.checkbox(
             &mut self.cfg.popup.extend_on_motion,
             "Extend timer while motion continues",
-        );
+        )
+        .on_hover_text("Resets the auto-close countdown if someone keeps moving inside a detection zone while the popup is open");
         ui.checkbox(
             &mut self.cfg.popup.click_through,
             "Click-through & non-focusable popup",
-        );
+        )
+        .on_hover_text("Prevents the popup from stealing keyboard focus and lets mouse clicks pass straight through to windows underneath");
+        ui.checkbox(&mut self.cfg.popup.fade_enabled, "Fade in / out")
+            .on_hover_text("Smoothly fades the popup window in when triggered and out when closing");
     }
 
     fn render_input_tab(&mut self, ui: &mut egui::Ui) {
@@ -1041,33 +1073,74 @@ impl PickerApp {
             ui.radio_value(&mut self.cfg.stream.mode, SourceMode::Webcam, "Webcam");
             ui.radio_value(&mut self.cfg.stream.mode, SourceMode::VideoFile, "Video File");
         });
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
         match self.cfg.stream.mode {
             SourceMode::Rtsp => {
-                ui.label("Sub-Stream URL (background monitoring):");
+                egui::Grid::new("rtsp_opts_grid")
+                    .num_columns(2)
+                    .spacing([18.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label("Stream Mode")
+                            .on_hover_text("Dual-Stream LOD uses the light sub-stream for monitoring and upgrades popups to main. Single Main keeps the 1080p main stream always warm for instant HD everywhere (uses slightly more CPU/RAM, 1 connection total).");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(
+                                &mut self.cfg.stream.rtsp_mode,
+                                RtspMode::DualLod,
+                                "Dual-Stream LOD",
+                            );
+                            ui.radio_value(
+                                &mut self.cfg.stream.rtsp_mode,
+                                RtspMode::SingleMain,
+                                "Single Main Stream",
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label("Transport")
+                            .on_hover_text("UDP usually connects faster on local Wi-Fi/LAN; switch to TCP if you see corrupted frames or packet loss.");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(
+                                &mut self.cfg.stream.rtsp_transport,
+                                RtspTransport::Udp,
+                                "UDP (faster)",
+                            );
+                            ui.radio_value(
+                                &mut self.cfg.stream.rtsp_transport,
+                                RtspTransport::Tcp,
+                                "TCP (reliable)",
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label("Timeout (sec)")
+                            .on_hover_text("Seconds without RTSP packets before treating the camera as disconnected");
+                        ui.add(
+                            egui::DragValue::new(&mut self.cfg.stream.stream_timeout_seconds)
+                                .range(3..=60),
+                        );
+                        ui.end_row();
+
+                        ui.label("Notify after fails")
+                            .on_hover_text("How many consecutive failed reconnect attempts before showing a Windows tray notification");
+                        ui.add(
+                            egui::DragValue::new(&mut self.cfg.stream.reconnect_notify_after)
+                                .range(1..=20),
+                        );
+                        ui.end_row();
+                    });
+
+                ui.add_space(10.0);
+                ui.label("Sub-Stream URL (background monitoring in Dual-Stream LOD):");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.cfg.stream.rtsp_sub_url)
                         .desired_width(f32::INFINITY),
                 );
-                ui.label("Main-Stream URL (popup display):");
+                ui.label("Main-Stream URL (popup display, or always-on in Single Main mode):");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.cfg.stream.rtsp_main_url)
                         .desired_width(f32::INFINITY),
                 );
-                ui.horizontal(|ui| {
-                    ui.label("Timeout (sec):");
-                    ui.add(
-                        egui::DragValue::new(&mut self.cfg.stream.stream_timeout_seconds)
-                            .range(3..=60),
-                    );
-                    ui.add_space(16.0);
-                    ui.label("Notify after fails:");
-                    ui.add(
-                        egui::DragValue::new(&mut self.cfg.stream.reconnect_notify_after)
-                            .range(1..=20),
-                    );
-                });
             }
             SourceMode::Webcam => {
                 ui.horizontal(|ui| {
@@ -1111,46 +1184,52 @@ impl PickerApp {
     }
 
     fn render_tuning_tab(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Check FPS:");
-            ui.add(egui::DragValue::new(&mut self.cfg.detection.check_fps).range(1..=30));
-            ui.add_space(16.0);
-            ui.label("Persistence (frames in a row):");
-            ui.add(
-                egui::DragValue::new(&mut self.cfg.detection.min_consecutive_hits).range(1..=10),
-            );
-        });
-        ui.add(
-            egui::Slider::new(&mut self.cfg.detection.pixel_diff_threshold, 5..=80)
-                .text("Pixel Diff Threshold"),
-        );
-        let mut pct = self.cfg.detection.min_changed_ratio * 100.0;
-        if ui
-            .add(egui::Slider::new(&mut pct, 0.5..=50.0).text("Min Zone Change %"))
-            .changed()
-        {
-            self.cfg.detection.min_changed_ratio = pct / 100.0;
-        }
-        let mut guard_strength =
-            ((1.0 - self.cfg.detection.global_flash_threshold) * 100.0).clamp(5.0, 95.0);
-        if ui
-            .add(
-                egui::Slider::new(&mut guard_strength, 5.0..=95.0)
-                    .text("Global Scene Guard Strength %"),
-            )
-            .changed()
-        {
-            self.cfg.detection.global_flash_threshold =
-                (1.0 - guard_strength / 100.0).clamp(0.05, 0.95);
-        }
-        ui.label(
-            egui::RichText::new(format!(
-                "Higher = stricter. Suppresses trigger if >= {:.0}% of area outside zones changes at once (camera shake, palm, lightning).",
-                self.cfg.detection.global_flash_threshold * 100.0
-            ))
-            .small()
-            .color(egui::Color32::from_rgb(185, 190, 200)),
-        );
+        ui.spacing_mut().slider_width = 240.0;
+        egui::Grid::new("tuning_grid")
+            .num_columns(2)
+            .spacing([20.0, 12.0])
+            .show(ui, |ui| {
+                ui.label("Check FPS")
+                    .on_hover_text("How many frames per second are analyzed for motion (higher = faster reaction, slightly more CPU)");
+                ui.add(egui::DragValue::new(&mut self.cfg.detection.check_fps).range(1..=30));
+                ui.end_row();
+
+                ui.label("Persistence (frames)")
+                    .on_hover_text("Number of consecutive frames a zone must show change before triggering. Filters 1-frame flickers like falling rain streaks or bugs.");
+                ui.add(
+                    egui::DragValue::new(&mut self.cfg.detection.min_consecutive_hits).range(1..=10),
+                );
+                ui.end_row();
+
+                ui.label("Pixel Diff Threshold")
+                    .on_hover_text("Minimum brightness change (0-255) for a single pixel to count as changed. Higher ignores subtle compression noise.");
+                ui.add(egui::Slider::new(
+                    &mut self.cfg.detection.pixel_diff_threshold,
+                    5..=80,
+                ));
+                ui.end_row();
+
+                ui.label("Min Zone Change %")
+                    .on_hover_text("Percentage of a zone's pixels that must change together to count as a motion hit.");
+                let mut pct = self.cfg.detection.min_changed_ratio * 100.0;
+                if ui.add(egui::Slider::new(&mut pct, 0.5..=50.0).suffix("%")).changed() {
+                    self.cfg.detection.min_changed_ratio = pct / 100.0;
+                }
+                ui.end_row();
+
+                ui.label("Global Scene Guard %")
+                    .on_hover_text("Higher = stricter. Compares pixels OUTSIDE all zones to ignore whole-frame events like camera shake, palm covering lens, headlights, or lightning.");
+                let mut guard_strength =
+                    ((1.0 - self.cfg.detection.global_flash_threshold) * 100.0).clamp(5.0, 95.0);
+                if ui
+                    .add(egui::Slider::new(&mut guard_strength, 5.0..=95.0).suffix("%"))
+                    .changed()
+                {
+                    self.cfg.detection.global_flash_threshold =
+                        (1.0 - guard_strength / 100.0).clamp(0.05, 0.95);
+                }
+                ui.end_row();
+            });
     }
 
     fn render_ffmpeg_tab(

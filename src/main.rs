@@ -3,6 +3,7 @@
 mod config;
 mod detector;
 mod picker;
+mod shm;
 mod startup;
 mod tray;
 mod viewer;

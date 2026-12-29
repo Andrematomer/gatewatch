@@ -1,4 +1,4 @@
-use crate::config::{Config, DetectionConfig, NormRect, QuadZone, SourceMode};
+use crate::config::{Config, DetectionConfig, QuadZone, RtspMode, SourceMode, ViewTransform};
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -231,10 +231,10 @@ impl MotionDetector {
     }
 }
 
-/// Converts a YUV420p frame (cropped to optional NormRect and aspect-fitted into `out_w x out_h`) to top-down BGRA bytes.
-pub fn yuv420_to_bgra_fitted(
+/// Converts a YUV420p frame using cover-fill (zero black bars at any window aspect ratio) to top-down BGRA bytes.
+pub fn yuv420_to_bgra_cover(
     yuv: &YuvFrame,
-    crop: Option<NormRect>,
+    view: &ViewTransform,
     out_w: u32,
     out_h: u32,
 ) -> Vec<u8> {
@@ -254,46 +254,37 @@ pub fn yuv420_to_bgra_fitted(
         return bgra;
     }
 
-    let (cx, cy, cw, ch) = match crop {
-        Some(r) => {
-            let (px, py, pw, ph) = r.to_pixel_rect(yuv.width, yuv.height);
-            (px as usize, py as usize, pw as usize, ph as usize)
-        }
-        None => (0, 0, sw, sh),
-    };
-
-    // Aspect-preserving fit inside ow x oh
-    let scale = (ow as f32 / cw as f32).min(oh as f32 / ch as f32);
-    let draw_w = ((cw as f32 * scale).round() as usize).clamp(1, ow);
-    let draw_h = ((ch as f32 * scale).round() as usize).clamp(1, oh);
-    let off_x = (ow - draw_w) / 2;
-    let off_y = (oh - draw_h) / 2;
+    let crop = view.cover_crop_rect(yuv.width, yuv.height, out_w, out_h);
+    let (px, py, pw, ph) = crop.to_pixel_rect(yuv.width, yuv.height);
+    let cx = px as usize;
+    let cy = py as usize;
+    let cw = pw as usize;
+    let ch = ph as usize;
 
     let y_plane = &yuv.data[..sw * sh];
     let u_len = (sw / 2) * (sh / 2);
     let u_plane = &yuv.data[sw * sh..sw * sh + u_len];
     let v_plane = &yuv.data[sw * sh + u_len..sw * sh + 2 * u_len];
 
-    for dy in 0..draw_h {
-        let sy = cy + (dy * ch) / draw_h;
-        let dst_row = (off_y + dy) * ow;
+    for dy in 0..oh {
+        let sy = (cy + (dy * ch) / oh).min(sh - 1);
+        let dst_row = dy * ow;
         let y_row = sy * sw;
         let uv_row = (sy / 2) * (sw / 2);
 
-        for dx in 0..draw_w {
-            let sx = cx + (dx * cw) / draw_w;
+        for dx in 0..ow {
+            let sx = (cx + (dx * cw) / ow).min(sw - 1);
             let y_val = y_plane[y_row + sx] as i32;
             let uv_idx = uv_row + (sx / 2);
             let u_val = u_plane[uv_idx] as i32 - 128;
             let v_val = v_plane[uv_idx] as i32 - 128;
 
-            // Standard BT.601/709 integer approximation
             let c = y_val - 16;
             let r = ((298 * c + 409 * v_val + 128) >> 8).clamp(0, 255) as u8;
             let g = ((298 * c - 100 * u_val - 208 * v_val + 128) >> 8).clamp(0, 255) as u8;
             let b = ((298 * c + 516 * u_val + 128) >> 8).clamp(0, 255) as u8;
 
-            let dst = (dst_row + off_x + dx) * 4;
+            let dst = (dst_row + dx) * 4;
             bgra[dst] = b;
             bgra[dst + 1] = g;
             bgra[dst + 2] = r;
@@ -302,6 +293,40 @@ pub fn yuv420_to_bgra_fitted(
     }
 
     bgra
+}
+
+pub fn yuv420_to_rgba(yuv: &YuvFrame) -> Vec<u8> {
+    let sw = yuv.width as usize;
+    let sh = yuv.height as usize;
+    let mut rgba = vec![255u8; sw * sh * 4];
+    if sw < 2 || sh < 2 || yuv.data.len() < sw * sh + (sw / 2) * (sh / 2) * 2 {
+        return rgba;
+    }
+    let y_plane = &yuv.data[..sw * sh];
+    let u_len = (sw / 2) * (sh / 2);
+    let u_plane = &yuv.data[sw * sh..sw * sh + u_len];
+    let v_plane = &yuv.data[sw * sh + u_len..sw * sh + 2 * u_len];
+
+    for sy in 0..sh {
+        let y_row = sy * sw;
+        let uv_row = (sy / 2) * (sw / 2);
+        for sx in 0..sw {
+            let y_val = y_plane[y_row + sx] as i32;
+            let uv_idx = uv_row + (sx / 2);
+            let u_val = u_plane[uv_idx] as i32 - 128;
+            let v_val = v_plane[uv_idx] as i32 - 128;
+            let c = y_val - 16;
+            let r = ((298 * c + 409 * v_val + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((298 * c - 100 * u_val - 208 * v_val + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((298 * c + 516 * u_val + 128) >> 8).clamp(0, 255) as u8;
+            let dst = (y_row + sx) * 4;
+            rgba[dst] = r;
+            rgba[dst + 1] = g;
+            rgba[dst + 2] = b;
+            rgba[dst + 3] = 255;
+        }
+    }
+    rgba
 }
 
 pub fn list_dshow_video_devices(ffmpeg_path: &str) -> Vec<String> {
@@ -353,7 +378,7 @@ pub fn build_ffmpeg_input_args(
             }
             Ok(vec![
                 "-rtsp_transport".into(),
-                "tcp".into(),
+                cfg.stream.rtsp_transport.as_ffmpeg_arg().to_string(),
                 "-timeout".into(),
                 timeout_us.to_string(),
                 "-analyzeduration".into(),
@@ -419,7 +444,7 @@ pub fn probe_source_resolution(
             }
             args.extend([
                 "-rtsp_transport".into(),
-                "tcp".into(),
+                cfg.stream.rtsp_transport.as_ffmpeg_arg().to_string(),
                 "-timeout".into(),
                 timeout_us,
                 "-analyzeduration".into(),
@@ -529,6 +554,38 @@ impl LivePreviewSession {
         let status_c = Arc::clone(&status);
 
         let handle = thread::spawn(move || {
+            // 1. Try instant zero-connection feed from daemon's RAM shared memory first!
+            if let Some(shm) = crate::shm::ShmReader::open() {
+                let mut last_seq = 0u64;
+                let mut got_shm_frame = false;
+                let start = std::time::Instant::now();
+                while !stop_c.load(Ordering::Relaxed) {
+                    if let Some(yuv) = shm.try_read_if_newer(last_seq) {
+                        last_seq = yuv.seq;
+                        if !got_shm_frame {
+                            got_shm_frame = true;
+                            *status_c.lock().unwrap() = "Live (shared)".into();
+                        }
+                        let rgba = yuv420_to_rgba(&yuv);
+                        *frame_c.lock().unwrap() = Some(RgbaFrame {
+                            seq: yuv.seq,
+                            width: yuv.width,
+                            height: yuv.height,
+                            rgba,
+                        });
+                        on_frame();
+                    } else if !got_shm_frame && start.elapsed() > Duration::from_millis(600) {
+                        break;
+                    } else {
+                        thread::sleep(Duration::from_millis(16));
+                    }
+                }
+                if got_shm_frame || stop_c.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+
+            // 2. Fallback: open ffmpeg directly (e.g. if daemon isn't streaming yet).
             let Some(ffmpeg) = cfg.resolve_ffmpeg() else {
                 *status_c.lock().unwrap() = "ffmpeg.exe not found.".into();
                 on_frame();
@@ -682,6 +739,7 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
         let mut consecutive_failures = 0u32;
         let mut notified_outage = false;
         let mut seq_counter = 0u64;
+        let mut shm_writer = crate::shm::ShmWriter::create();
 
         while !ctrl.stop.load(Ordering::Relaxed) {
             if ctrl.paused.load(Ordering::Relaxed) {
@@ -731,9 +789,11 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
             let timeout_secs = cfg.stream.stream_timeout_seconds.max(3);
             let timeout_us = (timeout_secs * 1_000_000).to_string();
             let notify_after = cfg.stream.reconnect_notify_after.max(1);
+            let prefer_main = cfg.stream.mode == SourceMode::Rtsp
+                && cfg.stream.rtsp_mode == RtspMode::SingleMain;
 
             let _ = tx.send(WatcherEvent::Status("Connecting to video source...".into()));
-            let (raw_w, raw_h) = match probe_source_resolution(&ffprobe, &cfg, false) {
+            let (raw_w, raw_h) = match probe_source_resolution(&ffprobe, &cfg, prefer_main) {
                 Ok(res) => res,
                 Err(e) => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
@@ -756,7 +816,7 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
             let width = (raw_w & !1).max(2);
             let height = (raw_h & !1).max(2);
 
-            let input_args = match build_ffmpeg_input_args(&cfg, &timeout_us, false) {
+            let input_args = match build_ffmpeg_input_args(&cfg, &timeout_us, prefer_main) {
                 Ok(a) => a,
                 Err(e) => {
                     let _ = tx.send(WatcherEvent::Status(e));
@@ -824,14 +884,18 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
                     break;
                 }
                 seq_counter = seq_counter.wrapping_add(1);
+                let yuv = YuvFrame {
+                    seq: seq_counter,
+                    width,
+                    height,
+                    data: frame.clone(),
+                };
+                if let Some(ref mut writer) = shm_writer {
+                    writer.publish(&yuv);
+                }
                 {
                     let mut guard = ctrl.latest_yuv.lock().unwrap();
-                    *guard = Some(YuvFrame {
-                        seq: seq_counter,
-                        width,
-                        height,
-                        data: frame.clone(),
-                    });
+                    *guard = Some(yuv);
                 }
 
                 if !got_frame {

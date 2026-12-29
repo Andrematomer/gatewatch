@@ -7,9 +7,13 @@ ffmpeg_path = ""
 [stream]
 # Input source mode: "rtsp" | "webcam" | "video_file"
 mode = "rtsp"
-# Low-resolution sub-stream used for background motion monitoring
+# RTSP mode: "dual_lod" (monitor sub, upgrade popup to main) | "single_main" (monitor main, instant 1080p everywhere)
+rtsp_mode = "dual_lod"
+# RTSP transport: "udp" (faster startup) | "tcp" (stricter reliability)
+rtsp_transport = "udp"
+# Low-resolution sub-stream used for background motion monitoring (dual_lod mode)
 rtsp_sub_url = ""
-# Full-resolution main stream used for the popup window
+# Full-resolution main stream used for popup display (and background monitoring in single_main mode)
 rtsp_main_url = ""
 # DirectShow device name when mode = "webcam"
 webcam_device = ""
@@ -45,6 +49,8 @@ extend_on_motion = true
 cooldown_seconds = 2
 # Make popup non-focusable and mouse click-through
 click_through = true
+# Smoothly fade popup in and out
+fade_enabled = true
 
 # Saved popup window placement in physical screen pixels (set interactively via Place / Resize Popup)
 # [popup.geometry]
