@@ -59,6 +59,7 @@ pub struct ViewTransform {
     pub zoom: f32,
     pub center_x: f32,
     pub center_y: f32,
+    pub rotation_deg: f32,
 }
 
 impl Default for ViewTransform {
@@ -67,6 +68,7 @@ impl Default for ViewTransform {
             zoom: 1.0,
             center_x: 0.5,
             center_y: 0.5,
+            rotation_deg: 0.0,
         }
     }
 }
@@ -273,16 +275,16 @@ pub enum SourceMode {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RtspMode {
-    #[default]
     DualLod,
+    #[default]
     SingleMain,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RtspTransport {
-    #[default]
     Udp,
+    #[default]
     Tcp,
 }
 
@@ -313,8 +315,8 @@ impl Default for StreamConfig {
     fn default() -> Self {
         Self {
             mode: SourceMode::Rtsp,
-            rtsp_mode: RtspMode::DualLod,
-            rtsp_transport: RtspTransport::Udp,
+            rtsp_mode: RtspMode::SingleMain,
+            rtsp_transport: RtspTransport::Tcp,
             rtsp_sub_url: String::new(),
             rtsp_main_url: String::new(),
             webcam_device: String::new(),

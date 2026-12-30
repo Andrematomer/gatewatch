@@ -32,10 +32,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW,
     PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
     ShowWindow, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, LWA_ALPHA, MSG,
-    SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SIZE,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -46,7 +47,6 @@ const FADE_TIMER_ID: usize = 99;
 const FADE_IN_MS: f32 = 180.0;
 const FADE_OUT_MS: f32 = 240.0;
 const STILL_ACTIVE_CODE: u32 = 259;
-const MK_CONTROL_FLAG: usize = 0x0008;
 
 static REGISTER_CLASS: Once = Once::new();
 
@@ -95,12 +95,19 @@ struct FrameBuffer {
     bgra: Vec<u8>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavDragMode {
+    None,
+    Move,
+    Zoom,
+    Rotate,
+}
+
 struct PlacementNavState {
     interactive: bool,
     view: ViewTransform,
     source_yuv: Option<YuvFrame>,
-    dragging_mid: bool,
-    ctrl_zooming: bool,
+    drag_mode: NavDragMode,
     last_x: i32,
     last_y: i32,
     anchor_u: f32,
@@ -138,8 +145,7 @@ impl ViewerShared {
                 interactive,
                 view,
                 source_yuv: None,
-                dragging_mid: false,
-                ctrl_zooming: false,
+                drag_mode: NavDragMode::None,
                 last_x: 0,
                 last_y: 0,
                 anchor_u: 0.5,
@@ -394,7 +400,7 @@ unsafe extern "system" fn viewer_wnd_proc(
             }
             0
         }
-        WM_MBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ViewerShared;
             if !ptr.is_null() {
                 let shared = &*ptr;
@@ -411,8 +417,11 @@ unsafe extern "system" fn viewer_wnd_proc(
                 let dst_h = (client.bottom - client.top).max(1) as f32;
                 let mut nav = shared.nav.lock().unwrap();
                 if nav.interactive {
-                    nav.dragging_mid = true;
-                    nav.ctrl_zooming = (wparam & MK_CONTROL_FLAG) != 0;
+                    nav.drag_mode = match msg {
+                        WM_LBUTTONDOWN => NavDragMode::Move,
+                        WM_MBUTTONDOWN => NavDragMode::Zoom,
+                        _ => NavDragMode::Rotate,
+                    };
                     nav.last_x = mx;
                     nav.last_y = my;
                     nav.anchor_u = (mx as f32 / dst_w).clamp(0.0, 1.0);
@@ -439,27 +448,42 @@ unsafe extern "system" fn viewer_wnd_proc(
                 let dst_w = (client.right - client.left).max(1) as u32;
                 let dst_h = (client.bottom - client.top).max(1) as u32;
                 let mut nav = shared.nav.lock().unwrap();
-                if nav.interactive && nav.dragging_mid {
+                if nav.interactive && nav.drag_mode != NavDragMode::None {
                     let dx = (mx - nav.last_x) as f32;
                     let dy = (my - nav.last_y) as f32;
                     nav.last_x = mx;
                     nav.last_y = my;
+                    let mode = nav.drag_mode;
                     if let Some((sw, sh)) = nav.source_yuv.as_ref().map(|y| (y.width, y.height)) {
-                        if nav.ctrl_zooming {
-                            let factor = (-dy * 0.008).exp();
-                            let au = nav.anchor_u;
-                            let av = nav.anchor_v;
-                            nav.view
-                                .zoom_around_cover(factor, au, av, sw, sh, dst_w, dst_h);
-                        } else {
-                            nav.view.pan_by_cover_delta(
-                                dx / dst_w as f32,
-                                dy / dst_h as f32,
-                                sw,
-                                sh,
-                                dst_w,
-                                dst_h,
-                            );
+                        match mode {
+                            NavDragMode::Move => {
+                                nav.view.pan_by_cover_delta(
+                                    dx / dst_w as f32,
+                                    dy / dst_h as f32,
+                                    sw,
+                                    sh,
+                                    dst_w,
+                                    dst_h,
+                                );
+                            }
+                            NavDragMode::Zoom => {
+                                let factor = (-dy * 0.008).exp();
+                                let au = nav.anchor_u;
+                                let av = nav.anchor_v;
+                                nav.view
+                                    .zoom_around_cover(factor, au, av, sw, sh, dst_w, dst_h);
+                            }
+                            NavDragMode::Rotate => {
+                                let mut deg = nav.view.rotation_deg + dx * 0.25;
+                                while deg > 180.0 {
+                                    deg -= 360.0;
+                                }
+                                while deg < -180.0 {
+                                    deg += 360.0;
+                                }
+                                nav.view.rotation_deg = deg;
+                            }
+                            NavDragMode::None => {}
                         }
                     }
                     drop(nav);
@@ -468,14 +492,13 @@ unsafe extern "system" fn viewer_wnd_proc(
             }
             0
         }
-        WM_MBUTTONUP => {
+        WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ViewerShared;
             if !ptr.is_null() {
                 let shared = &*ptr;
                 let mut nav = shared.nav.lock().unwrap();
-                if nav.dragging_mid {
-                    nav.dragging_mid = false;
-                    nav.ctrl_zooming = false;
+                if nav.drag_mode != NavDragMode::None {
+                    nav.drag_mode = NavDragMode::None;
                     drop(nav);
                     release_capture();
                 }
@@ -513,7 +536,7 @@ unsafe extern "system" fn viewer_wnd_proc(
                 let dst_w = (client.right - client.left).max(1) as u32;
                 let dst_h = (client.bottom - client.top).max(1) as u32;
 
-                let (is_interactive, current_zoom, interactive_bgra) = {
+                let (is_interactive, current_zoom, current_rot, interactive_bgra) = {
                     let nav = shared.nav.lock().unwrap();
                     let bgra = if nav.interactive {
                         nav.source_yuv
@@ -522,7 +545,7 @@ unsafe extern "system" fn viewer_wnd_proc(
                     } else {
                         None
                     };
-                    (nav.interactive, nav.view.zoom, bgra)
+                    (nav.interactive, nav.view.zoom, nav.view.rotation_deg, bgra)
                 };
 
                 let mut drew_video = false;
@@ -570,7 +593,7 @@ unsafe extern "system" fn viewer_wnd_proc(
                     DeleteObject(bar_brush as _);
 
                     let hint = format!(
-                        "Drag/Resize Window  |  Scroll or Ctrl+Mid-Drag: Zoom  |  Mid-Drag: Pan  |  F: Reset Zoom  ({current_zoom:.2}x)"
+                        "Left-Drag: Move  |  Mid-Drag: Zoom  |  Right-Drag: Rotate  |  F: Reset All  ({current_zoom:.2}x, {current_rot:.1}°)"
                     );
                     let mut whint = to_wide(&hint);
                     SetBkMode(hdc, TRANSPARENT as i32);
@@ -921,38 +944,87 @@ fn spawn_popup_lod_and_hd_feeder(
             return;
         }
 
-        // 2. High-definition Main Stream ffmpeg pipe (expression cover-fill crop, zero black bars!).
+        // 2. High-definition Main Stream ffmpeg pipe (expression cover-fill crop, or YUV->rotate when rotated!).
         if let Some(ffmpeg) = cfg.resolve_ffmpeg() {
             let timeout_us = (cfg.stream.stream_timeout_seconds.max(3) * 1_000_000).to_string();
             if let Ok(input_args) = build_ffmpeg_input_args(&cfg, &timeout_us, true) {
-                let vf = build_ffmpeg_cover_filter(view, w, h);
-                let mut args = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
-                args.extend(input_args);
-                args.extend([
-                    "-vf".into(),
-                    vf,
-                    "-f".into(),
-                    "rawvideo".into(),
-                    "pipe:1".into(),
-                ]);
-
-                if let Ok(mut child) = Command::new(&ffmpeg)
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .args(&args)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    let mut stdout = child.stdout.take().expect("piped stdout");
-                    shared.register_child(child);
-                    let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
-                    while !shared.stop.load(Ordering::Relaxed) && shared.alive.load(Ordering::Relaxed)
+                if view.rotation_deg.abs() >= 0.05 {
+                    let probe_res = cfg
+                        .resolve_ffprobe()
+                        .and_then(|fp| probe_source_resolution(&fp, &cfg, true).ok())
+                        .unwrap_or((1280, 720));
+                    let rw = (probe_res.0 & !1).max(2);
+                    let rh = (probe_res.1 & !1).max(2);
+                    let mut args = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+                    args.extend(input_args);
+                    args.extend([
+                        "-vf".into(),
+                        format!("scale={rw}:{rh},format=yuv420p"),
+                        "-f".into(),
+                        "rawvideo".into(),
+                        "pipe:1".into(),
+                    ]);
+                    if let Ok(mut child) = Command::new(&ffmpeg)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .args(&args)
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
                     {
-                        if stdout.read_exact(&mut buf).is_err() {
-                            break;
+                        let mut stdout = child.stdout.take().expect("piped stdout");
+                        shared.register_child(child);
+                        let y_len = (rw as usize) * (rh as usize);
+                        let mut buf = vec![0u8; y_len + y_len / 2];
+                        let mut seq = 0u64;
+                        while !shared.stop.load(Ordering::Relaxed)
+                            && shared.alive.load(Ordering::Relaxed)
+                        {
+                            if stdout.read_exact(&mut buf).is_err() {
+                                break;
+                            }
+                            seq += 1;
+                            hd_active.store(true, Ordering::Relaxed);
+                            let yuv = YuvFrame {
+                                seq,
+                                width: rw,
+                                height: rh,
+                                data: buf.clone(),
+                            };
+                            let bgra = yuv420_to_bgra_cover(&yuv, &view, w, h);
+                            shared.push_bgra_frame(w, h, bgra);
                         }
-                        hd_active.store(true, Ordering::Relaxed);
-                        shared.push_bgra_frame(w, h, buf.clone());
+                    }
+                } else {
+                    let vf = build_ffmpeg_cover_filter(view, w, h);
+                    let mut args = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+                    args.extend(input_args);
+                    args.extend([
+                        "-vf".into(),
+                        vf,
+                        "-f".into(),
+                        "rawvideo".into(),
+                        "pipe:1".into(),
+                    ]);
+
+                    if let Ok(mut child) = Command::new(&ffmpeg)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .args(&args)
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        let mut stdout = child.stdout.take().expect("piped stdout");
+                        shared.register_child(child);
+                        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+                        while !shared.stop.load(Ordering::Relaxed)
+                            && shared.alive.load(Ordering::Relaxed)
+                        {
+                            if stdout.read_exact(&mut buf).is_err() {
+                                break;
+                            }
+                            hd_active.store(true, Ordering::Relaxed);
+                            shared.push_bgra_frame(w, h, buf.clone());
+                        }
                     }
                 }
             }

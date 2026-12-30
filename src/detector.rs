@@ -231,7 +231,8 @@ impl MotionDetector {
     }
 }
 
-/// Converts a YUV420p frame using cover-fill (zero black bars at any window aspect ratio) to top-down BGRA bytes.
+/// Converts a YUV420p frame using cover-fill (zero black bars at any window aspect ratio)
+/// and optional free rotation (`view.rotation_deg`) to top-down BGRA bytes.
 pub fn yuv420_to_bgra_cover(
     yuv: &YuvFrame,
     view: &ViewTransform,
@@ -254,17 +255,76 @@ pub fn yuv420_to_bgra_cover(
         return bgra;
     }
 
+    let y_plane = &yuv.data[..sw * sh];
+    let u_len = (sw / 2) * (sh / 2);
+    let u_plane = &yuv.data[sw * sh..sw * sh + u_len];
+    let v_plane = &yuv.data[sw * sh + u_len..sw * sh + 2 * u_len];
+
+    if view.rotation_deg.abs() >= 0.05 {
+        let theta = view.rotation_deg.to_radians();
+        let cos_t = theta.cos();
+        let sin_t = theta.sin();
+        let dw_f = ow as f32;
+        let dh_f = oh as f32;
+        let sw_f = sw as f32;
+        let sh_f = sh as f32;
+
+        // Rotated window bounding box in source-aligned coordinates (guarantees zero black bars at zoom = 1.0).
+        let rot_bw = dw_f * cos_t.abs() + dh_f * sin_t.abs();
+        let rot_bh = dw_f * sin_t.abs() + dh_f * cos_t.abs();
+        let base_scale = (sw_f / rot_bw).min(sh_f / rot_bh);
+        let z = view.zoom.clamp(1.0, 12.0);
+        let inv_scale = base_scale / z;
+
+        let half_bw = rot_bw * inv_scale * 0.5;
+        let half_bh = rot_bh * inv_scale * 0.5;
+        let cx_px = (view.center_x * sw_f).clamp(half_bw, (sw_f - half_bw).max(half_bw));
+        let cy_px = (view.center_y * sh_f).clamp(half_bh, (sh_f - half_bh).max(half_bh));
+
+        let half_dw = dw_f * 0.5;
+        let half_dh = dh_f * 0.5;
+        let max_sx = (sw - 1) as i32;
+        let max_sy = (sh - 1) as i32;
+
+        for dy in 0..oh {
+            let py = dy as f32 - half_dh;
+            let dst_row = dy * ow;
+            for dx in 0..ow {
+                let px = dx as f32 - half_dw;
+                // Inverse rotation maps destination pixel -> source pixel.
+                let rx = px * cos_t + py * sin_t;
+                let ry = -px * sin_t + py * cos_t;
+                let sx_f = cx_px + rx * inv_scale;
+                let sy_f = cy_px + ry * inv_scale;
+
+                let sx = (sx_f.round() as i32).clamp(0, max_sx) as usize;
+                let sy = (sy_f.round() as i32).clamp(0, max_sy) as usize;
+                let y_val = y_plane[sy * sw + sx] as i32;
+                let uv_idx = (sy / 2) * (sw / 2) + (sx / 2);
+                let u_val = u_plane[uv_idx] as i32 - 128;
+                let v_val = v_plane[uv_idx] as i32 - 128;
+
+                let c = y_val - 16;
+                let r = ((298 * c + 409 * v_val + 128) >> 8).clamp(0, 255) as u8;
+                let g = ((298 * c - 100 * u_val - 208 * v_val + 128) >> 8).clamp(0, 255) as u8;
+                let b = ((298 * c + 516 * u_val + 128) >> 8).clamp(0, 255) as u8;
+
+                let dst = (dst_row + dx) * 4;
+                bgra[dst] = b;
+                bgra[dst + 1] = g;
+                bgra[dst + 2] = r;
+                bgra[dst + 3] = 255;
+            }
+        }
+        return bgra;
+    }
+
     let crop = view.cover_crop_rect(yuv.width, yuv.height, out_w, out_h);
     let (px, py, pw, ph) = crop.to_pixel_rect(yuv.width, yuv.height);
     let cx = px as usize;
     let cy = py as usize;
     let cw = pw as usize;
     let ch = ph as usize;
-
-    let y_plane = &yuv.data[..sw * sh];
-    let u_len = (sw / 2) * (sh / 2);
-    let u_plane = &yuv.data[sw * sh..sw * sh + u_len];
-    let v_plane = &yuv.data[sw * sh + u_len..sw * sh + 2 * u_len];
 
     for dy in 0..oh {
         let sy = (cy + (dy * ch) / oh).min(sh - 1);

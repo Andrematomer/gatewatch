@@ -952,8 +952,8 @@ impl PickerApp {
             ui.label("Window Placement: Default 640 × 360 at (40, 40)");
         }
         ui.label(format!(
-            "View Zoom: {:.2}x (press F inside Place / Resize Popup to reset)",
-            self.cfg.popup.view.zoom
+            "View: {:.2}x, {:.1}° (press F inside Place / Resize Popup to reset all)",
+            self.cfg.popup.view.zoom, self.cfg.popup.view.rotation_deg
         ));
 
         ui.add_space(6.0);
@@ -961,7 +961,7 @@ impl PickerApp {
             ui.horizontal(|ui| {
                 if ui
                     .button("Place / Resize Popup")
-                    .on_hover_text("Open a draggable/resizable live window where you can also zoom and pan (Scroll, Ctrl+Mid-Drag, Mid-Drag, F to reset)")
+                    .on_hover_text("Open a resizable live window (Left-Drag: Move video, Mid-Drag: Zoom, Right-Drag: Rotate, F: Reset All)")
                     .clicked()
                 {
                     match ViewerPlacementSession::start(&self.cfg) {

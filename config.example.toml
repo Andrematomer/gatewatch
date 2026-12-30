@@ -7,10 +7,10 @@ ffmpeg_path = ""
 [stream]
 # Input source mode: "rtsp" | "webcam" | "video_file"
 mode = "rtsp"
-# RTSP mode: "dual_lod" (monitor sub, upgrade popup to main) | "single_main" (monitor main, instant 1080p everywhere)
-rtsp_mode = "dual_lod"
-# RTSP transport: "udp" (faster startup) | "tcp" (stricter reliability)
-rtsp_transport = "udp"
+# RTSP mode: "single_main" (always-warm main stream, instant HD, 1 connection) | "dual_lod" (monitor sub, upgrade popup to main)
+rtsp_mode = "single_main"
+# RTSP transport: "tcp" (reliable, zero UDP macroblock glitches) | "udp" (lower overhead on clean LAN)
+rtsp_transport = "tcp"
 # Low-resolution sub-stream used for background motion monitoring (dual_lod mode)
 rtsp_sub_url = ""
 # Full-resolution main stream used for popup display (and background monitoring in single_main mode)
@@ -59,11 +59,12 @@ fade_enabled = true
 # width = 640
 # height = 360
 
-# Saved popup viewport zoom & pan (set interactively via Place / Resize Popup)
+# Saved popup viewport zoom, pan & free rotation (set interactively via Place / Resize Popup)
 [popup.view]
 zoom = 1.0
 center_x = 0.5
 center_y = 0.5
+rotation_deg = 0.0
 
 [ui]
 scale = 1.0
