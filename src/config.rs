@@ -120,7 +120,7 @@ impl ViewTransform {
         self.clamp_bounds();
     }
 
-    /// Computes normalized crop rect that fills `dst_w x dst_h` completely (zero black bars) at current zoom/center.
+    /// Computes normalized crop rect that fills `dst_w x dst_h` completely (zero black bars) when unrotated.
     pub fn cover_crop_rect(&self, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> NormRect {
         let sw = src_w.max(1) as f32;
         let sh = src_h.max(1) as f32;
@@ -148,47 +148,85 @@ impl ViewTransform {
         }
     }
 
-    pub fn zoom_around_cover(
-        &mut self,
-        factor: f32,
-        view_u: f32,
-        view_v: f32,
-        src_w: u32,
-        src_h: u32,
-        dst_w: u32,
-        dst_h: u32,
-    ) {
-        let u = view_u.clamp(0.0, 1.0);
-        let v = view_v.clamp(0.0, 1.0);
-        let old = self.cover_crop_rect(src_w, src_h, dst_w, dst_h);
-        let target_x = old.x + u * old.w;
-        let target_y = old.y + v * old.h;
-
-        self.zoom = (self.zoom * factor).clamp(1.0, 12.0);
-        let new_dummy = self.cover_crop_rect(src_w, src_h, dst_w, dst_h);
-        self.center_x = target_x - u * new_dummy.w + new_dummy.w * 0.5;
-        self.center_y = target_y - v * new_dummy.h + new_dummy.h * 0.5;
-        // Clamp against cover bounds
-        let final_r = self.cover_crop_rect(src_w, src_h, dst_w, dst_h);
-        self.center_x = final_r.x + final_r.w * 0.5;
-        self.center_y = final_r.y + final_r.h * 0.5;
+    /// Exact inverse scale (source pixels per destination pixel) matching `yuv420_to_bgra_cover`.
+    pub fn inv_scale(&self, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> f32 {
+        let sw = src_w.max(1) as f32;
+        let sh = src_h.max(1) as f32;
+        let dw = dst_w.max(1) as f32;
+        let dh = dst_h.max(1) as f32;
+        let theta = self.rotation_deg.to_radians();
+        let cos_a = theta.cos().abs();
+        let sin_a = theta.sin().abs();
+        let rot_bw = dw * cos_a + dh * sin_a;
+        let rot_bh = dw * sin_a + dh * cos_a;
+        let base_scale = (sw / rot_bw).min(sh / rot_bh);
+        base_scale / self.zoom.clamp(1.0, 12.0)
     }
 
-    pub fn pan_by_cover_delta(
+    /// Pans the video by exact destination pixel delta `(dx, dy)` so the grabbed point stays locked under the cursor at ANY zoom & rotation.
+    pub fn pan_by_screen_px(&mut self, dx: f32, dy: f32, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) {
+        let sw = src_w.max(1) as f32;
+        let sh = src_h.max(1) as f32;
+        let dw = dst_w.max(1) as f32;
+        let dh = dst_h.max(1) as f32;
+        let theta = self.rotation_deg.to_radians();
+        let cos_t = theta.cos();
+        let sin_t = theta.sin();
+        let inv = self.inv_scale(src_w, src_h, dst_w, dst_h);
+
+        // Rotate screen drag vector into source-aligned coordinates (inverse of forward rotation).
+        let rx = dx * cos_t + dy * sin_t;
+        let ry = -dx * sin_t + dy * cos_t;
+
+        self.center_x -= (rx * inv) / sw;
+        self.center_y -= (ry * inv) / sh;
+
+        let rot_bw = dw * cos_t.abs() + dh * sin_t.abs();
+        let rot_bh = dw * sin_t.abs() + dh * cos_t.abs();
+        let half_w = (rot_bw * inv * 0.5 / sw).min(0.5);
+        let half_h = (rot_bh * inv * 0.5 / sh).min(0.5);
+        self.center_x = self.center_x.clamp(half_w, 1.0 - half_w);
+        self.center_y = self.center_y.clamp(half_h, 1.0 - half_h);
+    }
+
+    pub fn zoom_around_screen_px(
         &mut self,
-        du: f32,
-        dv: f32,
+        factor: f32,
+        cursor_x: f32,
+        cursor_y: f32,
         src_w: u32,
         src_h: u32,
         dst_w: u32,
         dst_h: u32,
     ) {
-        let cur = self.cover_crop_rect(src_w, src_h, dst_w, dst_h);
-        self.center_x -= du * cur.w;
-        self.center_y -= dv * cur.h;
-        let final_r = self.cover_crop_rect(src_w, src_h, dst_w, dst_h);
-        self.center_x = final_r.x + final_r.w * 0.5;
-        self.center_y = final_r.y + final_r.h * 0.5;
+        let sw = src_w.max(1) as f32;
+        let sh = src_h.max(1) as f32;
+        let dw = dst_w.max(1) as f32;
+        let dh = dst_h.max(1) as f32;
+        let theta = self.rotation_deg.to_radians();
+        let cos_t = theta.cos();
+        let sin_t = theta.sin();
+
+        let px = cursor_x - dw * 0.5;
+        let py = cursor_y - dh * 0.5;
+        let rx = px * cos_t + py * sin_t;
+        let ry = -px * sin_t + py * cos_t;
+
+        let old_inv = self.inv_scale(src_w, src_h, dst_w, dst_h);
+        let target_sx = self.center_x * sw + rx * old_inv;
+        let target_sy = self.center_y * sh + ry * old_inv;
+
+        self.zoom = (self.zoom * factor).clamp(1.0, 12.0);
+        let new_inv = self.inv_scale(src_w, src_h, dst_w, dst_h);
+        self.center_x = (target_sx - rx * new_inv) / sw;
+        self.center_y = (target_sy - ry * new_inv) / sh;
+
+        let rot_bw = dw * cos_t.abs() + dh * sin_t.abs();
+        let rot_bh = dw * sin_t.abs() + dh * cos_t.abs();
+        let half_w = (rot_bw * new_inv * 0.5 / sw).min(0.5);
+        let half_h = (rot_bh * new_inv * 0.5 / sh).min(0.5);
+        self.center_x = self.center_x.clamp(half_w, 1.0 - half_w);
+        self.center_y = self.center_y.clamp(half_h, 1.0 - half_h);
     }
 }
 
@@ -198,7 +236,6 @@ pub struct QuadZone {
 }
 
 impl QuadZone {
-    /// Creates a 4-point quadrilateral sorted clockwise around its centroid so it never twists into a bowtie/boomerang.
     pub fn from_points_sanitized(mut pts: [NormPoint; 4]) -> Self {
         for p in &mut pts {
             *p = NormPoint::clamped(p.x, p.y);
@@ -263,50 +300,11 @@ pub struct PathsConfig {
     pub ffmpeg_path: String,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum SourceMode {
-    #[default]
-    Rtsp,
-    Webcam,
-    VideoFile,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum RtspMode {
-    DualLod,
-    #[default]
-    SingleMain,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum RtspTransport {
-    Udp,
-    #[default]
-    Tcp,
-}
-
-impl RtspTransport {
-    pub fn as_ffmpeg_arg(self) -> &'static str {
-        match self {
-            RtspTransport::Udp => "udp",
-            RtspTransport::Tcp => "tcp",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StreamConfig {
-    pub mode: SourceMode,
-    pub rtsp_mode: RtspMode,
-    pub rtsp_transport: RtspTransport,
-    pub rtsp_sub_url: String,
-    pub rtsp_main_url: String,
-    pub webcam_device: String,
-    pub video_file_path: String,
+    #[serde(alias = "rtsp_main_url")]
+    pub rtsp_url: String,
     pub stream_timeout_seconds: u64,
     pub reconnect_notify_after: u32,
 }
@@ -314,13 +312,7 @@ pub struct StreamConfig {
 impl Default for StreamConfig {
     fn default() -> Self {
         Self {
-            mode: SourceMode::Rtsp,
-            rtsp_mode: RtspMode::SingleMain,
-            rtsp_transport: RtspTransport::Tcp,
-            rtsp_sub_url: String::new(),
-            rtsp_main_url: String::new(),
-            webcam_device: String::new(),
-            video_file_path: String::new(),
+            rtsp_url: String::new(),
             stream_timeout_seconds: 10,
             reconnect_notify_after: 3,
         }
@@ -328,23 +320,8 @@ impl Default for StreamConfig {
 }
 
 impl StreamConfig {
-    pub fn is_watcher_configured(&self) -> bool {
-        match self.mode {
-            SourceMode::Rtsp => match self.rtsp_mode {
-                RtspMode::DualLod => !self.rtsp_sub_url.trim().is_empty(),
-                RtspMode::SingleMain => !self.rtsp_main_url.trim().is_empty(),
-            },
-            SourceMode::Webcam => !self.webcam_device.trim().is_empty(),
-            SourceMode::VideoFile => !self.video_file_path.trim().is_empty(),
-        }
-    }
-
-    pub fn is_popup_configured(&self) -> bool {
-        match self.mode {
-            SourceMode::Rtsp => !self.rtsp_main_url.trim().is_empty(),
-            SourceMode::Webcam => !self.webcam_device.trim().is_empty(),
-            SourceMode::VideoFile => !self.video_file_path.trim().is_empty(),
-        }
+    pub fn is_configured(&self) -> bool {
+        !self.rtsp_url.trim().is_empty()
     }
 }
 
@@ -451,6 +428,30 @@ impl Default for PopupConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct DebugConfig {
+    pub save_screenshot_on_trigger: bool,
+    pub screenshot_dir: String,
+    pub burn_metadata: bool,
+    pub draw_zones: bool,
+}
+
+impl Default for DebugConfig {
+    fn default() -> Self {
+        let default_dir = Config::app_dir()
+            .join("debug_triggers")
+            .to_string_lossy()
+            .to_string();
+        Self {
+            save_screenshot_on_trigger: false,
+            screenshot_dir: default_dir,
+            burn_metadata: true,
+            draw_zones: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UiConfig {
     pub scale: f32,
 }
@@ -468,6 +469,7 @@ pub struct Config {
     pub stream: StreamConfig,
     pub detection: DetectionConfig,
     pub popup: PopupConfig,
+    pub debug: DebugConfig,
     pub ui: UiConfig,
 }
 
@@ -637,9 +639,23 @@ zones = [{ x = 0.1, y = 0.2, w = 0.3, h = 0.4 }]
     fn cover_crop_fills_square_window_without_black_bars() {
         let vt = ViewTransform::default();
         let c = vt.cover_crop_rect(1920, 1080, 500, 500);
-        // 16:9 inside 1:1 should use full height and crop horizontal sides to 9/16
         assert!((c.h - 1.0).abs() < 1e-4);
         assert!((c.w - (1080.0 / 1920.0)).abs() < 1e-3);
         assert!((c.x - (1.0 - c.w) * 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn pan_by_screen_px_tracks_rotated_video_without_offset() {
+        let mut vt = ViewTransform {
+            zoom: 2.0,
+            center_x: 0.5,
+            center_y: 0.5,
+            rotation_deg: 90.0,
+        };
+        let inv = vt.inv_scale(1920, 1080, 640, 360);
+        vt.pan_by_screen_px(50.0, 0.0, 1920, 1080, 640, 360);
+        // At +90deg rotation, dragging screen +X moves source along -Y (so center_y increases).
+        assert!((vt.center_x - 0.5).abs() < 1e-4);
+        assert!((vt.center_y - (0.5 + (50.0 * inv) / 1080.0)).abs() < 1e-4);
     }
 }

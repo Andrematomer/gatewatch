@@ -1,7 +1,8 @@
 use crate::config::{file_mtime, Config};
+use crate::debug_shot::save_debug_screenshot;
 use crate::detector::{spawn_watcher, SharedYuvFrame, WatcherControl, WatcherEvent};
 use crate::startup;
-use crate::viewer::{is_external_webcam_yield_active, ViewerPopup};
+use crate::viewer::ViewerPopup;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
@@ -56,7 +57,6 @@ struct DaemonState {
 
 impl DaemonState {
     fn tick(&mut self) {
-        // 1. Hot-reload config.toml if edited/saved by the Visual Picker subprocess
         let curr_mtime = file_mtime(&self.cfg_path);
         if curr_mtime != self.last_cfg_mtime {
             if let Ok(new_cfg) = Config::load_from(&self.cfg_path) {
@@ -66,13 +66,6 @@ impl DaemonState {
             }
         }
 
-        // 2. Honor external webcam yield (when Picker is grabbing snapshot / placing / testing webcam)
-        let ext_yield = is_external_webcam_yield_active();
-        self.ctrl
-            .yield_for_external
-            .store(ext_yield, Ordering::Relaxed);
-
-        // 3. Check popup expiry / exit
         if let Some(popup) = self.active_popup.take() {
             if popup.is_expired() || !popup.is_alive() {
                 let cd = self.ctrl.config.lock().unwrap().popup.cooldown_seconds;
@@ -86,7 +79,6 @@ impl DaemonState {
             }
         }
 
-        // 4. Drain watcher events
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 WatcherEvent::Status(s) => {
@@ -109,29 +101,45 @@ impl DaemonState {
                     show_tray_notification(
                         self.hwnd,
                         "GateWatch — Reconnected",
-                        "Video source restored and monitoring resumed.",
+                        "Camera stream restored and monitoring resumed.",
                         false,
                     );
                 }
-                WatcherEvent::Motion { active_zones } => {
-                    if self.ctrl.paused.load(Ordering::Relaxed)
-                        || self.ctrl.yield_for_external.load(Ordering::Relaxed)
-                    {
+                WatcherEvent::Motion {
+                    active_zones,
+                    max_zone_ratio,
+                    outside_ratio,
+                    trigger_frame,
+                } => {
+                    if self.ctrl.paused.load(Ordering::Relaxed) {
                         continue;
                     }
                     let cfg = self.ctrl.config.lock().unwrap().clone();
+                    let fresh_cfg = Config::load_from(&self.cfg_path).unwrap_or(cfg);
+
                     if let Some(ref mut popup) = self.active_popup {
-                        if cfg.popup.extend_on_motion {
-                            popup.extend(cfg.popup.duration_seconds);
+                        if fresh_cfg.popup.extend_on_motion {
+                            popup.extend(fresh_cfg.popup.duration_seconds);
                         }
                     } else {
-                        // Always read freshest config.toml right before spawning a motion popup.
-                        let fresh_cfg = Config::load_from(&self.cfg_path).unwrap_or(cfg);
                         let in_cooldown = self
                             .cooldown_until
                             .map(|t| Instant::now() < t)
                             .unwrap_or(false);
                         if !in_cooldown {
+                            if fresh_cfg.debug.save_screenshot_on_trigger {
+                                let shot_cfg = fresh_cfg.clone();
+                                let zones_copy = active_zones.clone();
+                                std::thread::spawn(move || {
+                                    save_debug_screenshot(
+                                        &shot_cfg,
+                                        &trigger_frame,
+                                        &zones_copy,
+                                        max_zone_ratio,
+                                        outside_ratio,
+                                    );
+                                });
+                            }
                             match ViewerPopup::spawn(
                                 &fresh_cfg,
                                 Some(Arc::clone(&self.latest_yuv)),
@@ -194,7 +202,11 @@ impl DaemonState {
             let w_picker = to_wide("Configure (Visual Picker && Settings)...");
             let w_test = to_wide("Test Popup");
             let w_close = to_wide("Close Active Popup");
-            let w_pause = to_wide(if paused { "Resume Monitoring" } else { "Pause Monitoring" });
+            let w_pause = to_wide(if paused {
+                "Resume Monitoring"
+            } else {
+                "Pause Monitoring"
+            });
             let w_startup = to_wide("Start with Windows");
             let w_exit = to_wide("Exit");
 
@@ -397,13 +409,12 @@ fn show_tray_notification(hwnd: HWND, title: &str, body: &str, warning: bool) {
 
 pub fn run_daemon() -> Result<(), String> {
     let (cfg, cfg_path) = Config::load_or_create_default();
-    let needs_setup = !cfg.stream.is_watcher_configured() || cfg.detection.zones.is_empty();
+    let needs_setup = !cfg.stream.is_configured() || cfg.detection.zones.is_empty();
     let last_cfg_mtime = file_mtime(&cfg_path);
 
     let latest_yuv: SharedYuvFrame = Arc::new(Mutex::new(None));
     let ctrl = Arc::new(WatcherControl {
         paused: Arc::new(AtomicBool::new(false)),
-        yield_for_external: Arc::new(AtomicBool::new(false)),
         stop: Arc::new(AtomicBool::new(false)),
         reload: Arc::new(AtomicBool::new(false)),
         config: Arc::new(Mutex::new(cfg)),

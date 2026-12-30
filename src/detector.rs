@@ -1,4 +1,4 @@
-use crate::config::{Config, DetectionConfig, QuadZone, RtspMode, SourceMode, ViewTransform};
+use crate::config::{Config, DetectionConfig, QuadZone, ViewTransform};
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -12,7 +12,12 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone)]
 pub enum WatcherEvent {
-    Motion { active_zones: Vec<usize> },
+    Motion {
+        active_zones: Vec<usize>,
+        max_zone_ratio: f32,
+        outside_ratio: f32,
+        trigger_frame: YuvFrame,
+    },
     Status(String),
     DisconnectedAlert(String),
     Reconnected,
@@ -22,11 +27,13 @@ pub enum WatcherEvent {
 pub struct DetectionOutcome {
     pub triggered: bool,
     pub active_zones: Vec<usize>,
+    pub max_zone_ratio: f32,
+    pub outside_ratio: f32,
     #[allow(dead_code)]
     pub global_flash: bool,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct YuvFrame {
     pub seq: u64,
     pub width: u32,
@@ -119,6 +126,8 @@ impl MotionDetector {
             return DetectionOutcome {
                 triggered: false,
                 active_zones: Vec::new(),
+                max_zone_ratio: 0.0,
+                outside_ratio: 0.0,
                 global_flash: false,
             };
         }
@@ -126,7 +135,7 @@ impl MotionDetector {
         let thresh = cfg.pixel_diff_threshold.max(1) as f32;
         let neighbor_thresh = (thresh * 0.65).max(1.0);
 
-        // 1. Sample OUTSIDE all quadrilateral zones (2x2 stride) to catch lightning / headlights / IR switch.
+        // 1. Sample OUTSIDE all quadrilateral zones (2x2 stride) to catch lightning / headlights / IR / whole-frame shifts.
         let mut outside_samples: usize = 0;
         let mut outside_changed: usize = 0;
         for y in (0..self.height).step_by(2) {
@@ -141,12 +150,12 @@ impl MotionDetector {
                 }
             }
         }
-        let outside_changed_ratio = if outside_samples > 0 {
+        let outside_ratio = if outside_samples > 0 {
             outside_changed as f32 / outside_samples as f32
         } else {
             0.0
         };
-        let global_flash = outside_samples > 0 && outside_changed_ratio >= cfg.global_flash_threshold;
+        let global_flash = outside_samples > 0 && outside_ratio >= cfg.global_flash_threshold;
 
         if self.warmup_remaining > 0 || global_flash {
             if self.warmup_remaining > 0 {
@@ -160,12 +169,15 @@ impl MotionDetector {
             return DetectionOutcome {
                 triggered: false,
                 active_zones: Vec::new(),
+                max_zone_ratio: 0.0,
+                outside_ratio,
                 global_flash,
             };
         }
 
         // 2. Evaluate each precomputed quadrilateral pixel list with 4-neighbor spatial support.
         let mut active_zones = Vec::new();
+        let mut max_zone_ratio = 0.0_f32;
         self.pixel_active.fill(false);
 
         for (zi, coords) in self.zone_pixels.iter().enumerate() {
@@ -182,6 +194,9 @@ impl MotionDetector {
                 }
             }
             let ratio = changed as f32 / area as f32;
+            if ratio > max_zone_ratio {
+                max_zone_ratio = ratio;
+            }
             if ratio >= cfg.min_changed_ratio {
                 self.zone_hits[zi] = self.zone_hits[zi].saturating_add(1);
                 for &(x, y) in coords {
@@ -195,7 +210,7 @@ impl MotionDetector {
             }
         }
 
-        // 3. Adapt background slowly; slow down further inside active zones so lingering people don't fade out.
+        // 3. Adapt background slowly; slow down further inside active zones.
         let base_alpha = cfg.bg_alpha.clamp(0.001, 0.5);
         for i in 0..total {
             let alpha = if self.pixel_active[i] {
@@ -209,22 +224,36 @@ impl MotionDetector {
         DetectionOutcome {
             triggered: !active_zones.is_empty(),
             active_zones,
+            max_zone_ratio,
+            outside_ratio,
             global_flash: false,
         }
     }
 
     #[inline]
     fn has_neighbor_support(&self, frame: &[u8], x: usize, y: usize, nthresh: f32) -> bool {
-        if x > 0 && (frame[y * self.width + (x - 1)] as f32 - self.bg[y * self.width + (x - 1)]).abs() > nthresh {
+        if x > 0
+            && (frame[y * self.width + (x - 1)] as f32 - self.bg[y * self.width + (x - 1)]).abs()
+                > nthresh
+        {
             return true;
         }
-        if x + 1 < self.width && (frame[y * self.width + (x + 1)] as f32 - self.bg[y * self.width + (x + 1)]).abs() > nthresh {
+        if x + 1 < self.width
+            && (frame[y * self.width + (x + 1)] as f32 - self.bg[y * self.width + (x + 1)]).abs()
+                > nthresh
+        {
             return true;
         }
-        if y > 0 && (frame[(y - 1) * self.width + x] as f32 - self.bg[(y - 1) * self.width + x]).abs() > nthresh {
+        if y > 0
+            && (frame[(y - 1) * self.width + x] as f32 - self.bg[(y - 1) * self.width + x]).abs()
+                > nthresh
+        {
             return true;
         }
-        if y + 1 < self.height && (frame[(y + 1) * self.width + x] as f32 - self.bg[(y + 1) * self.width + x]).abs() > nthresh {
+        if y + 1 < self.height
+            && (frame[(y + 1) * self.width + x] as f32 - self.bg[(y + 1) * self.width + x]).abs()
+                > nthresh
+        {
             return true;
         }
         false
@@ -269,7 +298,6 @@ pub fn yuv420_to_bgra_cover(
         let sw_f = sw as f32;
         let sh_f = sh as f32;
 
-        // Rotated window bounding box in source-aligned coordinates (guarantees zero black bars at zoom = 1.0).
         let rot_bw = dw_f * cos_t.abs() + dh_f * sin_t.abs();
         let rot_bh = dw_f * sin_t.abs() + dh_f * cos_t.abs();
         let base_scale = (sw_f / rot_bw).min(sh_f / rot_bh);
@@ -291,14 +319,11 @@ pub fn yuv420_to_bgra_cover(
             let dst_row = dy * ow;
             for dx in 0..ow {
                 let px = dx as f32 - half_dw;
-                // Inverse rotation maps destination pixel -> source pixel.
                 let rx = px * cos_t + py * sin_t;
                 let ry = -px * sin_t + py * cos_t;
-                let sx_f = cx_px + rx * inv_scale;
-                let sy_f = cy_px + ry * inv_scale;
+                let sx = ((cx_px + rx * inv_scale).round() as i32).clamp(0, max_sx) as usize;
+                let sy = ((cy_px + ry * inv_scale).round() as i32).clamp(0, max_sy) as usize;
 
-                let sx = (sx_f.round() as i32).clamp(0, max_sx) as usize;
-                let sy = (sy_f.round() as i32).clamp(0, max_sy) as usize;
                 let y_val = y_plane[sy * sw + sx] as i32;
                 let uv_idx = (sy / 2) * (sw / 2) + (sx / 2);
                 let u_val = u_plane[uv_idx] as i32 - 128;
@@ -389,175 +414,61 @@ pub fn yuv420_to_rgba(yuv: &YuvFrame) -> Vec<u8> {
     rgba
 }
 
-pub fn list_dshow_video_devices(ffmpeg_path: &str) -> Vec<String> {
-    let Ok(out) = Command::new(ffmpeg_path)
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&out.stderr);
-    let mut devices = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.contains("(audio)") || trimmed.contains("Alternative name") {
-            continue;
-        }
-        if !(trimmed.contains("(video)") || trimmed.contains("(none)")) {
-            continue;
-        }
-        if let Some(start) = trimmed.find('"') {
-            if let Some(end_rel) = trimmed[start + 1..].find('"') {
-                let name = trimmed[start + 1..start + 1 + end_rel].trim().to_string();
-                if !name.is_empty() && !devices.contains(&name) {
-                    devices.push(name);
-                }
-            }
-        }
+pub fn build_ffmpeg_rtsp_tcp_args(rtsp_url: &str, timeout_secs: u64) -> Result<Vec<String>, String> {
+    let url = rtsp_url.trim();
+    if url.is_empty() {
+        return Err("RTSP URL is empty".into());
     }
-    devices
+    let timeout_us = (timeout_secs.max(3) * 1_000_000).to_string();
+    Ok(vec![
+        "-rtsp_transport".into(),
+        "tcp".into(),
+        "-timeout".into(),
+        timeout_us,
+        "-analyzeduration".into(),
+        "3000000".into(),
+        "-probesize".into(),
+        "2000000".into(),
+        "-fflags".into(),
+        "nobuffer".into(),
+        "-flags".into(),
+        "low_delay".into(),
+        "-i".into(),
+        url.to_string(),
+    ])
 }
 
-pub fn build_ffmpeg_input_args(
-    cfg: &Config,
-    timeout_us: &str,
-    prefer_main: bool,
-) -> Result<Vec<String>, String> {
-    match cfg.stream.mode {
-        SourceMode::Rtsp => {
-            let url = if prefer_main && !cfg.stream.rtsp_main_url.trim().is_empty() {
-                cfg.stream.rtsp_main_url.trim()
-            } else {
-                cfg.stream.rtsp_sub_url.trim()
-            };
-            if url.is_empty() {
-                return Err("RTSP URL is empty".into());
-            }
-            Ok(vec![
-                "-rtsp_transport".into(),
-                cfg.stream.rtsp_transport.as_ffmpeg_arg().to_string(),
-                "-timeout".into(),
-                timeout_us.to_string(),
-                "-analyzeduration".into(),
-                "3000000".into(),
-                "-probesize".into(),
-                "2000000".into(),
-                "-fflags".into(),
-                "nobuffer".into(),
-                "-flags".into(),
-                "low_delay".into(),
-                "-i".into(),
-                url.to_string(),
-            ])
-        }
-        SourceMode::Webcam => {
-            let dev = cfg.stream.webcam_device.trim();
-            if dev.is_empty() {
-                return Err("Webcam device is empty".into());
-            }
-            Ok(vec![
-                "-f".into(),
-                "dshow".into(),
-                "-fflags".into(),
-                "nobuffer".into(),
-                "-flags".into(),
-                "low_delay".into(),
-                "-i".into(),
-                format!("video={dev}"),
-            ])
-        }
-        SourceMode::VideoFile => {
-            let path = cfg.stream.video_file_path.trim();
-            if path.is_empty() {
-                return Err("Video file path is empty".into());
-            }
-            Ok(vec![
-                "-re".into(),
-                "-stream_loop".into(),
-                "-1".into(),
-                "-i".into(),
-                path.to_string(),
-            ])
-        }
-    }
-}
-
-pub fn probe_source_resolution(
+pub fn probe_rtsp_resolution(
     ffprobe_path: &str,
-    cfg: &Config,
-    prefer_main: bool,
+    rtsp_url: &str,
+    timeout_secs: u64,
 ) -> Result<(u32, u32), String> {
-    let timeout_us = (cfg.stream.stream_timeout_seconds.max(3) * 1_000_000).to_string();
-    let mut args: Vec<String> = vec!["-v".into(), "error".into()];
-    match cfg.stream.mode {
-        SourceMode::Rtsp => {
-            let url = if prefer_main && !cfg.stream.rtsp_main_url.trim().is_empty() {
-                cfg.stream.rtsp_main_url.trim()
-            } else {
-                cfg.stream.rtsp_sub_url.trim()
-            };
-            if url.is_empty() {
-                return Err("RTSP URL is empty".into());
-            }
-            args.extend([
-                "-rtsp_transport".into(),
-                cfg.stream.rtsp_transport.as_ffmpeg_arg().to_string(),
-                "-timeout".into(),
-                timeout_us,
-                "-analyzeduration".into(),
-                "3000000".into(),
-                "-probesize".into(),
-                "2000000".into(),
-                "-select_streams".into(),
-                "v:0".into(),
-                "-show_entries".into(),
-                "stream=width,height".into(),
-                "-of".into(),
-                "csv=s=x:p=0".into(),
-                url.to_string(),
-            ]);
-        }
-        SourceMode::Webcam => {
-            let dev = cfg.stream.webcam_device.trim();
-            if dev.is_empty() {
-                return Err("Webcam device is empty".into());
-            }
-            args.extend([
-                "-f".into(),
-                "dshow".into(),
-                "-select_streams".into(),
-                "v:0".into(),
-                "-show_entries".into(),
-                "stream=width,height".into(),
-                "-of".into(),
-                "csv=s=x:p=0".into(),
-                "-i".into(),
-                format!("video={dev}"),
-            ]);
-        }
-        SourceMode::VideoFile => {
-            let path = cfg.stream.video_file_path.trim();
-            if path.is_empty() {
-                return Err("Video file path is empty".into());
-            }
-            args.extend([
-                "-select_streams".into(),
-                "v:0".into(),
-                "-show_entries".into(),
-                "stream=width,height".into(),
-                "-of".into(),
-                "csv=s=x:p=0".into(),
-                path.to_string(),
-            ]);
-        }
+    let url = rtsp_url.trim();
+    if url.is_empty() {
+        return Err("RTSP URL is empty".into());
     }
-
+    let timeout_us = (timeout_secs.max(3) * 1_000_000).to_string();
     let out = Command::new(ffprobe_path)
         .creation_flags(CREATE_NO_WINDOW)
-        .args(&args)
+        .args([
+            "-v",
+            "error",
+            "-rtsp_transport",
+            "tcp",
+            "-timeout",
+            &timeout_us,
+            "-analyzeduration",
+            "3000000",
+            "-probesize",
+            "2000000",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=s=x:p=0",
+            url,
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -614,7 +525,7 @@ impl LivePreviewSession {
         let status_c = Arc::clone(&status);
 
         let handle = thread::spawn(move || {
-            // 1. Try instant zero-connection feed from daemon's RAM shared memory first!
+            // 1. Instant zero-connection feed from daemon's RAM shared memory!
             if let Some(shm) = crate::shm::ShmReader::open() {
                 let mut last_seq = 0u64;
                 let mut got_shm_frame = false;
@@ -624,7 +535,7 @@ impl LivePreviewSession {
                         last_seq = yuv.seq;
                         if !got_shm_frame {
                             got_shm_frame = true;
-                            *status_c.lock().unwrap() = "Live (shared)".into();
+                            *status_c.lock().unwrap() = "Live".into();
                         }
                         let rgba = yuv420_to_rgba(&yuv);
                         *frame_c.lock().unwrap() = Some(RgbaFrame {
@@ -645,7 +556,7 @@ impl LivePreviewSession {
                 }
             }
 
-            // 2. Fallback: open ffmpeg directly (e.g. if daemon isn't streaming yet).
+            // 2. Fallback: open ffmpeg directly if daemon isn't streaming yet.
             let Some(ffmpeg) = cfg.resolve_ffmpeg() else {
                 *status_c.lock().unwrap() = "ffmpeg.exe not found.".into();
                 on_frame();
@@ -656,41 +567,28 @@ impl LivePreviewSession {
                 on_frame();
                 return;
             };
-
-            let use_webcam_yield = cfg.stream.mode == SourceMode::Webcam;
-            if use_webcam_yield {
-                crate::viewer::set_external_webcam_yield(true);
-                thread::sleep(Duration::from_millis(240));
-            }
-
-            let prefer_main = cfg.stream.mode == SourceMode::Rtsp
-                && !cfg.stream.rtsp_main_url.trim().is_empty();
-            let (raw_w, raw_h) = match probe_source_resolution(&ffprobe, &cfg, prefer_main) {
+            let (raw_w, raw_h) = match probe_rtsp_resolution(
+                &ffprobe,
+                &cfg.stream.rtsp_url,
+                cfg.stream.stream_timeout_seconds,
+            ) {
                 Ok(res) => res,
                 Err(e) => {
-                    *status_c.lock().unwrap() = format!("Preview probe failed: {e}");
-                    if use_webcam_yield {
-                        crate::viewer::set_external_webcam_yield(false);
-                    }
+                    *status_c.lock().unwrap() = format!("Stream probe failed: {e}");
                     on_frame();
                     return;
                 }
             };
-
-            // Cap preview texture width at 1280px so live Zone Editor drawing stays crisp and super responsive.
             let (w, h) = if raw_w > 1280 {
                 let nh = ((raw_h as f32 * (1280.0 / raw_w as f32)).round() as u32) & !1;
                 (1280u32, nh.max(2))
             } else {
                 ((raw_w & !1).max(2), (raw_h & !1).max(2))
             };
-
-            let timeout_us = (cfg.stream.stream_timeout_seconds.max(3) * 1_000_000).to_string();
-            let Ok(input_args) = build_ffmpeg_input_args(&cfg, &timeout_us, prefer_main) else {
-                *status_c.lock().unwrap() = "Input source is not configured.".into();
-                if use_webcam_yield {
-                    crate::viewer::set_external_webcam_yield(false);
-                }
+            let Ok(input_args) =
+                build_ffmpeg_rtsp_tcp_args(&cfg.stream.rtsp_url, cfg.stream.stream_timeout_seconds)
+            else {
+                *status_c.lock().unwrap() = "RTSP URL is empty.".into();
                 on_frame();
                 return;
             };
@@ -705,50 +603,37 @@ impl LivePreviewSession {
                 "pipe:1".into(),
             ]);
 
-            let spawned = Command::new(&ffmpeg)
+            if let Ok(mut proc_child) = Command::new(&ffmpeg)
                 .creation_flags(CREATE_NO_WINDOW)
                 .args(&args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
-                .spawn();
-
-            let Ok(mut proc_child) = spawned else {
-                *status_c.lock().unwrap() = "Failed launching ffmpeg for preview.".into();
-                if use_webcam_yield {
-                    crate::viewer::set_external_webcam_yield(false);
+                .spawn()
+            {
+                let mut stdout = proc_child.stdout.take().expect("piped stdout");
+                *child_c.lock().unwrap() = Some(proc_child);
+                let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+                let mut seq = 0u64;
+                while !stop_c.load(Ordering::Relaxed) {
+                    if stdout.read_exact(&mut buf).is_err() {
+                        break;
+                    }
+                    seq += 1;
+                    if seq == 1 {
+                        *status_c.lock().unwrap() = "Live".into();
+                    }
+                    *frame_c.lock().unwrap() = Some(RgbaFrame {
+                        seq,
+                        width: w,
+                        height: h,
+                        rgba: buf.clone(),
+                    });
+                    on_frame();
                 }
-                on_frame();
-                return;
-            };
-
-            let mut stdout = proc_child.stdout.take().expect("piped stdout");
-            *child_c.lock().unwrap() = Some(proc_child);
-
-            let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
-            let mut seq = 0u64;
-            while !stop_c.load(Ordering::Relaxed) {
-                if stdout.read_exact(&mut buf).is_err() {
-                    break;
-                }
-                seq += 1;
-                if seq == 1 {
-                    *status_c.lock().unwrap() = format!("Live ({raw_w}x{raw_h})");
-                }
-                *frame_c.lock().unwrap() = Some(RgbaFrame {
-                    seq,
-                    width: w,
-                    height: h,
-                    rgba: buf.clone(),
-                });
-                on_frame();
             }
-
             if let Some(mut ch) = child_c.lock().unwrap().take() {
                 let _ = ch.kill();
                 let _ = ch.wait();
-            }
-            if use_webcam_yield {
-                crate::viewer::set_external_webcam_yield(false);
             }
         });
 
@@ -786,7 +671,6 @@ impl Drop for LivePreviewSession {
 
 pub struct WatcherControl {
     pub paused: Arc<AtomicBool>,
-    pub yield_for_external: Arc<AtomicBool>,
     pub stop: Arc<AtomicBool>,
     pub reload: Arc<AtomicBool>,
     pub config: Arc<Mutex<Config>>,
@@ -812,20 +696,14 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
                 backoff_secs = 1;
                 continue;
             }
-            if ctrl.yield_for_external.load(Ordering::Relaxed) {
-                while ctrl.yield_for_external.load(Ordering::Relaxed)
-                    && !ctrl.stop.load(Ordering::Relaxed)
-                {
-                    thread::sleep(Duration::from_millis(150));
-                }
-                continue;
-            }
 
             let cfg = ctrl.config.lock().unwrap().clone();
             ctrl.reload.store(false, Ordering::Relaxed);
 
-            if !cfg.stream.is_watcher_configured() {
-                let _ = tx.send(WatcherEvent::Status("Waiting for source config (open Visual Picker)".into()));
+            if !cfg.stream.is_configured() {
+                let _ = tx.send(WatcherEvent::Status(
+                    "Waiting for RTSP URL (open Configure)".into(),
+                ));
                 wait_or_signal(&ctrl, Duration::from_secs(2));
                 continue;
             }
@@ -847,42 +725,36 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
             };
 
             let timeout_secs = cfg.stream.stream_timeout_seconds.max(3);
-            let timeout_us = (timeout_secs * 1_000_000).to_string();
             let notify_after = cfg.stream.reconnect_notify_after.max(1);
-            let prefer_main = cfg.stream.mode == SourceMode::Rtsp
-                && cfg.stream.rtsp_mode == RtspMode::SingleMain;
 
-            let _ = tx.send(WatcherEvent::Status("Connecting to video source...".into()));
-            let (raw_w, raw_h) = match probe_source_resolution(&ffprobe, &cfg, prefer_main) {
-                Ok(res) => res,
-                Err(e) => {
-                    consecutive_failures = consecutive_failures.saturating_add(1);
-                    let _ = tx.send(WatcherEvent::Status(format!(
-                        "Reconnect {consecutive_failures}/{notify_after}: {e}"
-                    )));
-                    if consecutive_failures >= notify_after && !notified_outage {
-                        notified_outage = true;
-                        let _ = tx.send(WatcherEvent::DisconnectedAlert(format!(
-                            "Video source unreachable after {consecutive_failures} attempts ({e}). Retrying in background."
+            let _ = tx.send(WatcherEvent::Status("Connecting to RTSP stream...".into()));
+            let (raw_w, raw_h) =
+                match probe_rtsp_resolution(&ffprobe, &cfg.stream.rtsp_url, timeout_secs) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        let _ = tx.send(WatcherEvent::Status(format!(
+                            "Reconnect {consecutive_failures}/{notify_after}: {e}"
                         )));
+                        if consecutive_failures >= notify_after && !notified_outage {
+                            notified_outage = true;
+                            let _ = tx.send(WatcherEvent::DisconnectedAlert(format!(
+                                "Camera stream unreachable after {consecutive_failures} attempts ({e}). Retrying in background."
+                            )));
+                        }
+                        wait_or_signal(&ctrl, Duration::from_secs(backoff_secs));
+                        backoff_secs = (backoff_secs * 2).min(15);
+                        continue;
                     }
-                    wait_or_signal(&ctrl, Duration::from_secs(backoff_secs));
-                    backoff_secs = (backoff_secs * 2).min(15);
-                    continue;
-                }
-            };
+                };
 
-            // Ensure even dimensions for YUV420p
             let width = (raw_w & !1).max(2);
             let height = (raw_h & !1).max(2);
 
-            let input_args = match build_ffmpeg_input_args(&cfg, &timeout_us, prefer_main) {
-                Ok(a) => a,
-                Err(e) => {
-                    let _ = tx.send(WatcherEvent::Status(e));
-                    wait_or_signal(&ctrl, Duration::from_secs(2));
-                    continue;
-                }
+            let Ok(input_args) = build_ffmpeg_rtsp_tcp_args(&cfg.stream.rtsp_url, timeout_secs)
+            else {
+                wait_or_signal(&ctrl, Duration::from_secs(2));
+                continue;
             };
 
             let fps = cfg.detection.check_fps.clamp(1, 30);
@@ -932,12 +804,12 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
             let y_len = (width * height) as usize;
             let frame_len = y_len + (y_len / 2);
             let mut frame = vec![0u8; frame_len];
-            let mut detector = MotionDetector::new(width as usize, height as usize, &cfg.detection.zones);
+            let mut detector =
+                MotionDetector::new(width as usize, height as usize, &cfg.detection.zones);
             let mut got_frame = false;
 
             while !ctrl.stop.load(Ordering::Relaxed)
                 && !ctrl.paused.load(Ordering::Relaxed)
-                && !ctrl.yield_for_external.load(Ordering::Relaxed)
                 && !ctrl.reload.load(Ordering::Relaxed)
             {
                 if stdout.read_exact(&mut frame).is_err() {
@@ -955,7 +827,7 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
                 }
                 {
                     let mut guard = ctrl.latest_yuv.lock().unwrap();
-                    *guard = Some(yuv);
+                    *guard = Some(yuv.clone());
                 }
 
                 if !got_frame {
@@ -972,6 +844,9 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
                 if outcome.triggered {
                     let _ = tx.send(WatcherEvent::Motion {
                         active_zones: outcome.active_zones,
+                        max_zone_ratio: outcome.max_zone_ratio,
+                        outside_ratio: outcome.outside_ratio,
+                        trigger_frame: yuv,
                     });
                 }
             }
@@ -981,7 +856,6 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
 
             if !ctrl.stop.load(Ordering::Relaxed)
                 && !ctrl.paused.load(Ordering::Relaxed)
-                && !ctrl.yield_for_external.load(Ordering::Relaxed)
                 && !ctrl.reload.load(Ordering::Relaxed)
             {
                 consecutive_failures = consecutive_failures.saturating_add(1);
@@ -991,7 +865,7 @@ pub fn spawn_watcher(ctrl: Arc<WatcherControl>, tx: Sender<WatcherEvent>) -> thr
                 if consecutive_failures >= notify_after && !notified_outage {
                     notified_outage = true;
                     let _ = tx.send(WatcherEvent::DisconnectedAlert(format!(
-                        "Video source disconnected and failed {consecutive_failures} reconnect attempts. Retrying in background."
+                        "Camera stream disconnected and failed {consecutive_failures} reconnect attempts. Retrying in background."
                     )));
                 }
                 wait_or_signal(&ctrl, Duration::from_secs(backoff_secs));
@@ -1007,7 +881,6 @@ fn wait_or_signal(ctrl: &WatcherControl, duration: Duration) {
         if ctrl.stop.load(Ordering::Relaxed)
             || ctrl.reload.load(Ordering::Relaxed)
             || ctrl.paused.load(Ordering::Relaxed)
-            || ctrl.yield_for_external.load(Ordering::Relaxed)
         {
             break;
         }

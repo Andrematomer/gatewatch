@@ -1,8 +1,7 @@
-use crate::config::{Config, NormPoint, QuadZone, RtspMode, RtspTransport, SourceMode, ViewTransform};
-use crate::detector::{list_dshow_video_devices, LivePreviewSession};
-use crate::shm::ShmReader;
+use crate::config::{Config, NormPoint, QuadZone, ViewTransform};
+use crate::detector::LivePreviewSession;
 use crate::startup;
-use crate::viewer::{set_external_webcam_yield, ViewerPlacementSession, ViewerPopup};
+use crate::viewer::{ViewerPlacementSession, ViewerPopup};
 use eframe::egui;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -23,6 +22,7 @@ enum SettingsTab {
     Popup,
     Input,
     Tuning,
+    Debug,
     FFmpeg,
     System,
 }
@@ -120,11 +120,6 @@ pub fn run_picker() -> Result<(), String> {
         }
     }
 
-    let webcam_devices = cfg
-        .resolve_ffmpeg()
-        .map(|ff| list_dshow_video_devices(&ff))
-        .unwrap_or_default();
-
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([980.0, 680.0])
         .with_min_inner_size([680.0, 500.0])
@@ -147,7 +142,6 @@ pub fn run_picker() -> Result<(), String> {
                 cfg,
                 cfg_path,
                 start_with_windows,
-                webcam_devices,
                 active_tab: SettingsTab::Popup,
                 preview_session: None,
                 preview_tex: None,
@@ -165,7 +159,6 @@ pub fn run_picker() -> Result<(), String> {
                 active_edit: ActiveEdit::None,
                 placement: None,
                 test_popup: None,
-                test_popup_webcam_yield: false,
                 downloading_ffmpeg: false,
                 ffmpeg_dl_rx: None,
                 ffmpeg_dl_status: String::new(),
@@ -182,7 +175,6 @@ struct PickerApp {
     cfg: Config,
     cfg_path: PathBuf,
     start_with_windows: bool,
-    webcam_devices: Vec<String>,
     active_tab: SettingsTab,
 
     // Inline Zones tab live preview
@@ -204,7 +196,6 @@ struct PickerApp {
     // Placement & Test popup
     placement: Option<ViewerPlacementSession>,
     test_popup: Option<ViewerPopup>,
-    test_popup_webcam_yield: bool,
 
     // FFmpeg download
     downloading_ffmpeg: bool,
@@ -225,8 +216,8 @@ impl PickerApp {
 
     fn start_zones_preview(&mut self, ctx: &egui::Context) {
         self.stop_zones_preview();
-        if !self.cfg.stream.is_popup_configured() && !self.cfg.stream.is_watcher_configured() {
-            self.flash_title(ctx, "Configure Input first");
+        if !self.cfg.stream.is_configured() {
+            self.flash_title(ctx, "Configure RTSP URL first");
             return;
         }
         if self.cfg.resolve_ffmpeg().is_none() {
@@ -396,10 +387,6 @@ impl PickerApp {
         if let Some(tp) = self.test_popup.take() {
             if tp.is_expired() || !tp.is_alive() {
                 tp.close();
-                if self.test_popup_webcam_yield {
-                    set_external_webcam_yield(false);
-                    self.test_popup_webcam_yield = false;
-                }
                 self.flash_title(ctx, "Test popup finished");
             } else {
                 self.test_popup = Some(tp);
@@ -436,9 +423,6 @@ impl Drop for PickerApp {
         if let Some(tp) = self.test_popup.take() {
             tp.close();
         }
-        if self.test_popup_webcam_yield {
-            set_external_webcam_yield(false);
-        }
     }
 }
 
@@ -466,6 +450,7 @@ impl eframe::App for PickerApp {
                         (SettingsTab::Popup, "Popup"),
                         (SettingsTab::Input, "Input"),
                         (SettingsTab::Tuning, "Tuning"),
+                        (SettingsTab::Debug, "Debug"),
                         (SettingsTab::FFmpeg, "FFmpeg"),
                         (SettingsTab::System, "System"),
                     ];
@@ -557,6 +542,7 @@ impl eframe::App for PickerApp {
                 SettingsTab::Popup => self.render_popup_tab(ctx, ui, accent_btn),
                 SettingsTab::Input => self.render_input_tab(ui),
                 SettingsTab::Tuning => self.render_tuning_tab(ui),
+                SettingsTab::Debug => self.render_debug_tab(ui),
                 SettingsTab::FFmpeg => self.render_ffmpeg_tab(ctx, ui, accent_btn),
                 SettingsTab::System => self.render_system_tab(ctx, ui),
             });
@@ -961,7 +947,7 @@ impl PickerApp {
             ui.horizontal(|ui| {
                 if ui
                     .button("Place / Resize Popup")
-                    .on_hover_text("Open a resizable live window (Left-Drag: Move video, Mid-Drag: Zoom, Right-Drag: Rotate, F: Reset All)")
+                    .on_hover_text("Open borderless preview window (Drag: Move Window, Edges: Resize, Mid-Drag: Move Video, Ctrl+Up/Down: Zoom, Right-Drag: Rotate, F: Reset)")
                     .clicked()
                 {
                     match ViewerPlacementSession::start(&self.cfg) {
@@ -975,15 +961,9 @@ impl PickerApp {
                 if self.test_popup.is_none() {
                     if ui
                         .button("Test Popup")
-                        .on_hover_text("Preview the actual borderless, click-through popup using your saved placement and zoom")
+                        .on_hover_text("Preview the actual borderless, click-through popup using your saved placement, zoom, and rotation")
                         .clicked()
                     {
-                        let has_shm = ShmReader::open().is_some();
-                        let use_yield = self.cfg.stream.mode == SourceMode::Webcam && !has_shm;
-                        if use_yield {
-                            set_external_webcam_yield(true);
-                            thread::sleep(Duration::from_millis(240));
-                        }
                         match ViewerPopup::spawn(
                             &self.cfg,
                             None,
@@ -991,24 +971,14 @@ impl PickerApp {
                         ) {
                             Ok(p) => {
                                 self.test_popup = Some(p);
-                                self.test_popup_webcam_yield = use_yield;
                                 self.flash_title(ctx, "Test popup active");
                             }
-                            Err(e) => {
-                                if use_yield {
-                                    set_external_webcam_yield(false);
-                                }
-                                self.flash_title(ctx, &e);
-                            }
+                            Err(e) => self.flash_title(ctx, &e),
                         }
                     }
                 } else if ui.button("Close Test Popup").clicked() {
                     if let Some(tp) = self.test_popup.take() {
                         tp.close();
-                        if self.test_popup_webcam_yield {
-                            set_external_webcam_yield(false);
-                            self.test_popup_webcam_yield = false;
-                        }
                     }
                 }
             });
@@ -1068,119 +1038,63 @@ impl PickerApp {
     }
 
     fn render_input_tab(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut self.cfg.stream.mode, SourceMode::Rtsp, "RTSP Camera");
-            ui.radio_value(&mut self.cfg.stream.mode, SourceMode::Webcam, "Webcam");
-            ui.radio_value(&mut self.cfg.stream.mode, SourceMode::VideoFile, "Video File");
-        });
+        ui.label("RTSP Stream URL (TCP):");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.cfg.stream.rtsp_url).desired_width(f32::INFINITY),
+        );
         ui.add_space(10.0);
-
-        match self.cfg.stream.mode {
-            SourceMode::Rtsp => {
-                egui::Grid::new("rtsp_opts_grid")
-                    .num_columns(2)
-                    .spacing([18.0, 10.0])
-                    .show(ui, |ui| {
-                        ui.label("Stream Mode")
-                            .on_hover_text("Dual-Stream LOD uses the light sub-stream for monitoring and upgrades popups to main. Single Main keeps the 1080p main stream always warm for instant HD everywhere (uses slightly more CPU/RAM, 1 connection total).");
-                        ui.horizontal(|ui| {
-                            ui.radio_value(
-                                &mut self.cfg.stream.rtsp_mode,
-                                RtspMode::DualLod,
-                                "Dual-Stream LOD",
-                            );
-                            ui.radio_value(
-                                &mut self.cfg.stream.rtsp_mode,
-                                RtspMode::SingleMain,
-                                "Single Main Stream",
-                            );
-                        });
-                        ui.end_row();
-
-                        ui.label("Transport")
-                            .on_hover_text("UDP usually connects faster on local Wi-Fi/LAN; switch to TCP if you see corrupted frames or packet loss.");
-                        ui.horizontal(|ui| {
-                            ui.radio_value(
-                                &mut self.cfg.stream.rtsp_transport,
-                                RtspTransport::Udp,
-                                "UDP (faster)",
-                            );
-                            ui.radio_value(
-                                &mut self.cfg.stream.rtsp_transport,
-                                RtspTransport::Tcp,
-                                "TCP (reliable)",
-                            );
-                        });
-                        ui.end_row();
-
-                        ui.label("Timeout (sec)")
-                            .on_hover_text("Seconds without RTSP packets before treating the camera as disconnected");
-                        ui.add(
-                            egui::DragValue::new(&mut self.cfg.stream.stream_timeout_seconds)
-                                .range(3..=60),
-                        );
-                        ui.end_row();
-
-                        ui.label("Notify after fails")
-                            .on_hover_text("How many consecutive failed reconnect attempts before showing a Windows tray notification");
-                        ui.add(
-                            egui::DragValue::new(&mut self.cfg.stream.reconnect_notify_after)
-                                .range(1..=20),
-                        );
-                        ui.end_row();
-                    });
-
-                ui.add_space(10.0);
-                ui.label("Sub-Stream URL (background monitoring in Dual-Stream LOD):");
+        egui::Grid::new("rtsp_opts_grid")
+            .num_columns(2)
+            .spacing([18.0, 10.0])
+            .show(ui, |ui| {
+                ui.label("Timeout (sec)")
+                    .on_hover_text("Seconds without RTSP packets before treating the camera as disconnected");
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.cfg.stream.rtsp_sub_url)
-                        .desired_width(f32::INFINITY),
+                    egui::DragValue::new(&mut self.cfg.stream.stream_timeout_seconds).range(3..=60),
                 );
-                ui.label("Main-Stream URL (popup display, or always-on in Single Main mode):");
+                ui.end_row();
+
+                ui.label("Notify after fails")
+                    .on_hover_text("How many consecutive failed reconnect attempts before showing a Windows tray notification");
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.cfg.stream.rtsp_main_url)
-                        .desired_width(f32::INFINITY),
+                    egui::DragValue::new(&mut self.cfg.stream.reconnect_notify_after).range(1..=20),
                 );
-            }
-            SourceMode::Webcam => {
-                ui.horizontal(|ui| {
-                    ui.label("Camera Device:");
-                    if ui.button("Refresh Devices").clicked() {
-                        if let Some(ff) = self.cfg.resolve_ffmpeg() {
-                            self.webcam_devices = list_dshow_video_devices(&ff);
-                        }
-                    }
-                });
-                let selected_label = if self.cfg.stream.webcam_device.trim().is_empty() {
-                    "Select a camera device...".to_string()
-                } else {
-                    self.cfg.stream.webcam_device.clone()
-                };
-                egui::ComboBox::from_id_salt("webcam_combo")
-                    .width(ui.available_width())
-                    .selected_text(selected_label)
-                    .show_ui(ui, |ui| {
-                        for dev in &self.webcam_devices {
-                            ui.selectable_value(
-                                &mut self.cfg.stream.webcam_device,
-                                dev.clone(),
-                                dev,
-                            );
-                        }
-                    });
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.cfg.stream.webcam_device)
-                        .desired_width(f32::INFINITY),
-                );
-            }
-            SourceMode::VideoFile => {
-                ui.label("Video File Path (loops for testing):");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.cfg.stream.video_file_path)
-                        .desired_width(f32::INFINITY),
-                );
-            }
+                ui.end_row();
+            });
+    }
+
+    fn render_debug_tab(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(
+            &mut self.cfg.debug.save_screenshot_on_trigger,
+            "Save screenshot on trigger",
+        )
+        .on_hover_text("Writes a PNG frame to disk whenever motion triggers (off by default to avoid SSD writes)");
+        ui.add_space(8.0);
+        ui.label("Save folder:");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.cfg.debug.screenshot_dir)
+                .desired_width(f32::INFINITY),
+        );
+        if ui.button("Open Folder").clicked() {
+            let dir = if self.cfg.debug.screenshot_dir.trim().is_empty() {
+                Config::app_dir().join("debug_triggers")
+            } else {
+                PathBuf::from(self.cfg.debug.screenshot_dir.trim())
+            };
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = Command::new("explorer").arg(dir).spawn();
         }
+        ui.add_space(10.0);
+        ui.checkbox(
+            &mut self.cfg.debug.burn_metadata,
+            "Burn metadata text into screenshot",
+        )
+        .on_hover_text("Adds a top banner with timestamp, zone #, changed %, outside %, pixel diff threshold, and persistence hits");
+        ui.checkbox(
+            &mut self.cfg.debug.draw_zones,
+            "Include detection zones on screenshot",
+        )
+        .on_hover_text("Draws all 4-point detection zones (triggered zone highlighted in yellow)");
     }
 
     fn render_tuning_tab(&mut self, ui: &mut egui::Ui) {

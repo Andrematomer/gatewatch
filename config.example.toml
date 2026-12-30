@@ -5,27 +5,15 @@
 ffmpeg_path = ""
 
 [stream]
-# Input source mode: "rtsp" | "webcam" | "video_file"
-mode = "rtsp"
-# RTSP mode: "single_main" (always-warm main stream, instant HD, 1 connection) | "dual_lod" (monitor sub, upgrade popup to main)
-rtsp_mode = "single_main"
-# RTSP transport: "tcp" (reliable, zero UDP macroblock glitches) | "udp" (lower overhead on clean LAN)
-rtsp_transport = "tcp"
-# Low-resolution sub-stream used for background motion monitoring (dual_lod mode)
-rtsp_sub_url = ""
-# Full-resolution main stream used for popup display (and background monitoring in single_main mode)
-rtsp_main_url = ""
-# DirectShow device name when mode = "webcam"
-webcam_device = ""
-# Local video file path when mode = "video_file" (loops automatically for offline testing)
-video_file_path = ""
+# Full-resolution RTSP stream URL (always uses stable TCP transport)
+rtsp_url = ""
 # Socket I/O timeout in seconds before treating an unresponsive RTSP stream as disconnected
 stream_timeout_seconds = 10
 # Number of failed reconnect attempts before showing a Windows notification
 reconnect_notify_after = 3
 
 [detection]
-# Frames per second sampled from the sub-stream for motion math (e.g. 10)
+# Frames per second sampled from the stream for motion math (e.g. 10)
 check_fps = 10
 # Per-pixel brightness difference threshold (1..255)
 pixel_diff_threshold = 24
@@ -52,12 +40,13 @@ click_through = true
 # Smoothly fade popup in and out
 fade_enabled = true
 
-# Saved popup window placement in physical screen pixels (set interactively via Place / Resize Popup)
-# [popup.geometry]
-# x = 40
-# y = 40
-# width = 640
-# height = 360
+# Saved popup window placement (set interactively via Place / Resize Popup)
+# [popup.ratio_geometry]
+# monitor_device = "\\\\.\\DISPLAY1"
+# rel_x = 0.5
+# rel_y = 0.0
+# rel_w = 0.5
+# rel_h = 0.5
 
 # Saved popup viewport zoom, pan & free rotation (set interactively via Place / Resize Popup)
 [popup.view]
@@ -65,6 +54,13 @@ zoom = 1.0
 center_x = 0.5
 center_y = 0.5
 rotation_deg = 0.0
+
+[debug]
+# Save a PNG screenshot whenever motion triggers (off by default)
+save_screenshot_on_trigger = false
+screenshot_dir = ""
+burn_metadata = true
+draw_zones = true
 
 [ui]
 scale = 1.0

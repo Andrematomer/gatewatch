@@ -1,6 +1,6 @@
-use crate::config::{Config, RatioGeometry, RtspMode, SourceMode, ViewTransform, WindowGeometry};
+use crate::config::{Config, RatioGeometry, ViewTransform, WindowGeometry};
 use crate::detector::{
-    build_ffmpeg_input_args, probe_source_resolution, yuv420_to_bgra_cover, SharedYuvFrame,
+    build_ffmpeg_rtsp_tcp_args, probe_rtsp_resolution, yuv420_to_bgra_cover, SharedYuvFrame,
     YuvFrame,
 };
 use crate::shm::ShmReader;
@@ -8,13 +8,12 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
     EnumDisplayMonitors, FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromWindow,
@@ -24,19 +23,18 @@ use windows_sys::Win32::Graphics::Gdi::{
     TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_RBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, PostMessageW,
     PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-    ShowWindow, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, LWA_ALPHA, MSG,
-    SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    IDC_ARROW, LWA_ALPHA, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -46,7 +44,10 @@ const WM_APP_FADE_OUT: u32 = WM_APP + 12;
 const FADE_TIMER_ID: usize = 99;
 const FADE_IN_MS: f32 = 180.0;
 const FADE_OUT_MS: f32 = 240.0;
-const STILL_ACTIVE_CODE: u32 = 259;
+const RESIZE_BORDER_PX: i32 = 8;
+const MK_RBUTTON_FLAG: usize = 0x0002;
+const MK_MBUTTON_FLAG: usize = 0x0010;
+const MK_CONTROL_FLAG: usize = 0x0008;
 
 static REGISTER_CLASS: Once = Once::new();
 
@@ -98,7 +99,8 @@ struct FrameBuffer {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NavDragMode {
     None,
-    Move,
+    MoveWindow,
+    PanVideo,
     Zoom,
     Rotate,
 }
@@ -108,10 +110,12 @@ struct PlacementNavState {
     view: ViewTransform,
     source_yuv: Option<YuvFrame>,
     drag_mode: NavDragMode,
-    last_x: i32,
-    last_y: i32,
-    anchor_u: f32,
-    anchor_v: f32,
+    last_client_x: i32,
+    last_client_y: i32,
+    last_screen_x: i32,
+    last_screen_y: i32,
+    anchor_px_x: f32,
+    anchor_px_y: f32,
 }
 
 struct ViewerShared {
@@ -146,10 +150,12 @@ impl ViewerShared {
                 view,
                 source_yuv: None,
                 drag_mode: NavDragMode::None,
-                last_x: 0,
-                last_y: 0,
-                anchor_u: 0.5,
-                anchor_v: 0.5,
+                last_client_x: 0,
+                last_client_y: 0,
+                last_screen_x: 0,
+                last_screen_y: 0,
+                anchor_px_x: width as f32 * 0.5,
+                anchor_px_y: height as f32 * 0.5,
             }),
             fade: Mutex::new(FadeState {
                 enabled: use_fade,
@@ -265,6 +271,42 @@ unsafe fn release_capture() {
     ReleaseCapture();
 }
 
+unsafe fn hit_test_borderless_resize(hwnd: HWND, lparam: LPARAM) -> LRESULT {
+    let sx = (lparam & 0xFFFF) as i16 as i32;
+    let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    GetWindowRect(hwnd, &mut r);
+    let left = sx - r.left < RESIZE_BORDER_PX;
+    let right = r.right - sx < RESIZE_BORDER_PX;
+    let top = sy - r.top < RESIZE_BORDER_PX;
+    let bottom = r.bottom - sy < RESIZE_BORDER_PX;
+
+    if top && left {
+        HTTOPLEFT as LRESULT
+    } else if top && right {
+        HTTOPRIGHT as LRESULT
+    } else if bottom && left {
+        HTBOTTOMLEFT as LRESULT
+    } else if bottom && right {
+        HTBOTTOMRIGHT as LRESULT
+    } else if left {
+        HTLEFT as LRESULT
+    } else if right {
+        HTRIGHT as LRESULT
+    } else if top {
+        HTTOP as LRESULT
+    } else if bottom {
+        HTBOTTOM as LRESULT
+    } else {
+        HTCLIENT as LRESULT
+    }
+}
+
 unsafe extern "system" fn viewer_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -282,12 +324,18 @@ unsafe extern "system" fn viewer_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_ERASEBKGND => 1,
-        WM_SIZE => {
-            InvalidateRect(hwnd, std::ptr::null(), 0);
-            0
+        WM_NCHITTEST => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ViewerShared;
+            if !ptr.is_null() {
+                let is_interactive = (*ptr).nav.lock().unwrap().interactive;
+                if is_interactive {
+                    return hit_test_borderless_resize(hwnd, lparam);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_APP_NEW_FRAME => {
+        WM_ERASEBKGND => 1,
+        WM_SIZE | WM_APP_NEW_FRAME => {
             InvalidateRect(hwnd, std::ptr::null(), 0);
             0
         }
@@ -386,13 +434,17 @@ unsafe extern "system" fn viewer_wnd_proc(
                 let dst_h = (client.bottom - client.top).max(1) as u32;
                 let mut nav = shared.nav.lock().unwrap();
                 if nav.interactive {
-                    let u = (pt.x as f32 / dst_w as f32).clamp(0.0, 1.0);
-                    let v = (pt.y as f32 / dst_h as f32).clamp(0.0, 1.0);
                     let factor = 1.15_f32.powf(delta);
                     if let Some((sw, sh)) = nav.source_yuv.as_ref().map(|y| (y.width, y.height)) {
-                        nav.view.zoom_around_cover(factor, u, v, sw, sh, dst_w, dst_h);
-                    } else {
-                        nav.view.zoom_around(factor, u, v);
+                        nav.view.zoom_around_screen_px(
+                            factor,
+                            pt.x as f32,
+                            pt.y as f32,
+                            sw,
+                            sh,
+                            dst_w,
+                            dst_h,
+                        );
                     }
                     drop(nav);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -406,26 +458,30 @@ unsafe extern "system" fn viewer_wnd_proc(
                 let shared = &*ptr;
                 let mx = (lparam & 0xFFFF) as i16 as i32;
                 let my = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                let mut client = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                GetClientRect(hwnd, &mut client);
-                let dst_w = (client.right - client.left).max(1) as f32;
-                let dst_h = (client.bottom - client.top).max(1) as f32;
+                let mut spt = POINT { x: mx, y: my };
+                ClientToScreen(hwnd, &mut spt);
+                let ctrl_down = (wparam & MK_CONTROL_FLAG) != 0
+                    || (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+                let rbtn_down = (wparam & MK_RBUTTON_FLAG) != 0
+                    || (GetAsyncKeyState(VK_RBUTTON as i32) as u16 & 0x8000) != 0;
+
                 let mut nav = shared.nav.lock().unwrap();
                 if nav.interactive {
-                    nav.drag_mode = match msg {
-                        WM_LBUTTONDOWN => NavDragMode::Move,
-                        WM_MBUTTONDOWN => NavDragMode::Zoom,
-                        _ => NavDragMode::Rotate,
+                    nav.drag_mode = if ctrl_down {
+                        NavDragMode::Zoom
+                    } else if msg == WM_RBUTTONDOWN || rbtn_down {
+                        NavDragMode::Rotate
+                    } else if msg == WM_MBUTTONDOWN || (wparam & MK_MBUTTON_FLAG) != 0 {
+                        NavDragMode::PanVideo
+                    } else {
+                        NavDragMode::MoveWindow
                     };
-                    nav.last_x = mx;
-                    nav.last_y = my;
-                    nav.anchor_u = (mx as f32 / dst_w).clamp(0.0, 1.0);
-                    nav.anchor_v = (my as f32 / dst_h).clamp(0.0, 1.0);
+                    nav.last_client_x = mx;
+                    nav.last_client_y = my;
+                    nav.last_screen_x = spt.x;
+                    nav.last_screen_y = spt.y;
+                    nav.anchor_px_x = mx as f32;
+                    nav.anchor_px_y = my as f32;
                     drop(nav);
                     set_capture(hwnd);
                 }
@@ -438,6 +494,8 @@ unsafe extern "system" fn viewer_wnd_proc(
                 let shared = &*ptr;
                 let mx = (lparam & 0xFFFF) as i16 as i32;
                 let my = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let mut spt = POINT { x: mx, y: my };
+                ClientToScreen(hwnd, &mut spt);
                 let mut client = RECT {
                     left: 0,
                     top: 0,
@@ -447,47 +505,91 @@ unsafe extern "system" fn viewer_wnd_proc(
                 GetClientRect(hwnd, &mut client);
                 let dst_w = (client.right - client.left).max(1) as u32;
                 let dst_h = (client.bottom - client.top).max(1) as u32;
+
+                let ctrl_down = (wparam & MK_CONTROL_FLAG) != 0
+                    || (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+                // Pen barrel button mapped to right-click can arrive via MK_RBUTTON/VK_RBUTTON
+                // even when Windows Ink routed the initial down through WM_LBUTTONDOWN.
+                let rbtn_down = (wparam & MK_RBUTTON_FLAG) != 0
+                    || (GetAsyncKeyState(VK_RBUTTON as i32) as u16 & 0x8000) != 0;
+
                 let mut nav = shared.nav.lock().unwrap();
-                if nav.interactive && nav.drag_mode != NavDragMode::None {
-                    let dx = (mx - nav.last_x) as f32;
-                    let dy = (my - nav.last_y) as f32;
-                    nav.last_x = mx;
-                    nav.last_y = my;
-                    let mode = nav.drag_mode;
-                    if let Some((sw, sh)) = nav.source_yuv.as_ref().map(|y| (y.width, y.height)) {
-                        match mode {
-                            NavDragMode::Move => {
-                                nav.view.pan_by_cover_delta(
-                                    dx / dst_w as f32,
-                                    dy / dst_h as f32,
-                                    sw,
-                                    sh,
-                                    dst_w,
-                                    dst_h,
-                                );
-                            }
-                            NavDragMode::Zoom => {
-                                let factor = (-dy * 0.008).exp();
-                                let au = nav.anchor_u;
-                                let av = nav.anchor_v;
-                                nav.view
-                                    .zoom_around_cover(factor, au, av, sw, sh, dst_w, dst_h);
-                            }
-                            NavDragMode::Rotate => {
-                                let mut deg = nav.view.rotation_deg + dx * 0.25;
-                                while deg > 180.0 {
-                                    deg -= 360.0;
-                                }
-                                while deg < -180.0 {
-                                    deg += 360.0;
-                                }
-                                nav.view.rotation_deg = deg;
-                            }
-                            NavDragMode::None => {}
+                if nav.interactive {
+                    let cdx = (mx - nav.last_client_x) as f32;
+                    let cdy = (my - nav.last_client_y) as f32;
+                    let sdx = spt.x - nav.last_screen_x;
+                    let sdy = spt.y - nav.last_screen_y;
+                    nav.last_client_x = mx;
+                    nav.last_client_y = my;
+                    nav.last_screen_x = spt.x;
+                    nav.last_screen_y = spt.y;
+
+                    // Dynamically honor pen barrel-button / right-button even mid-drag
+                    let effective_mode = if ctrl_down && (nav.drag_mode != NavDragMode::None || cdy.abs() > 0.0) {
+                        NavDragMode::Zoom
+                    } else if nav.drag_mode != NavDragMode::None && rbtn_down {
+                        NavDragMode::Rotate
+                    } else {
+                        nav.drag_mode
+                    };
+
+                    if effective_mode == NavDragMode::MoveWindow {
+                        drop(nav);
+                        let mut wr = RECT {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        };
+                        GetWindowRect(hwnd, &mut wr);
+                        let mut cur = POINT { x: 0, y: 0 };
+                        GetCursorPos(&mut cur);
+                        if sdx != 0 || sdy != 0 {
+                            SetWindowPos(
+                                hwnd,
+                                std::ptr::null_mut(),
+                                wr.left + sdx,
+                                wr.top + sdy,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                            // Keep screen tracking synced after moving the window origin.
+                            let mut st = (*ptr).nav.lock().unwrap();
+                            st.last_screen_x = cur.x;
+                            st.last_screen_y = cur.y;
                         }
+                    } else if effective_mode != NavDragMode::None {
+                        if let Some((sw, sh)) = nav.source_yuv.as_ref().map(|y| (y.width, y.height))
+                        {
+                            match effective_mode {
+                                NavDragMode::PanVideo => {
+                                    nav.view.pan_by_screen_px(cdx, cdy, sw, sh, dst_w, dst_h);
+                                }
+                                NavDragMode::Zoom => {
+                                    let factor = (-cdy * 0.008).exp();
+                                    let ax = nav.anchor_px_x;
+                                    let ay = nav.anchor_px_y;
+                                    nav.view.zoom_around_screen_px(
+                                        factor, ax, ay, sw, sh, dst_w, dst_h,
+                                    );
+                                }
+                                NavDragMode::Rotate => {
+                                    let mut deg = nav.view.rotation_deg + cdx * 0.25;
+                                    while deg > 180.0 {
+                                        deg -= 360.0;
+                                    }
+                                    while deg < -180.0 {
+                                        deg += 360.0;
+                                    }
+                                    nav.view.rotation_deg = deg;
+                                }
+                                NavDragMode::MoveWindow | NavDragMode::None => {}
+                            }
+                        }
+                        drop(nav);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
-                    drop(nav);
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
             }
             0
@@ -593,7 +695,7 @@ unsafe extern "system" fn viewer_wnd_proc(
                     DeleteObject(bar_brush as _);
 
                     let hint = format!(
-                        "Left-Drag: Move  |  Mid-Drag: Zoom  |  Right-Drag: Rotate  |  F: Reset All  ({current_zoom:.2}x, {current_rot:.1}°)"
+                        "Drag: Move Window  |  Mid-Drag: Move Video  |  Ctrl+Up/Down: Zoom  |  Right-Drag: Rotate  |  F: Reset  ({current_zoom:.2}x, {current_rot:.1}°)"
                     );
                     let mut whint = to_wide(&hint);
                     SetBkMode(hdc, TRANSPARENT as i32);
@@ -760,25 +862,6 @@ fn solid_dark_bgra(w: u32, h: u32) -> Vec<u8> {
     out
 }
 
-/// Expression-based cover-fill crop filter for ffmpeg (zero black bars at any popup aspect ratio).
-fn build_ffmpeg_cover_filter(view: ViewTransform, win_w: u32, win_h: u32) -> String {
-    let w = (win_w & !1).max(2);
-    let h = (win_h & !1).max(2);
-    let dar = w as f32 / h as f32;
-    let z = view.zoom.clamp(1.0, 12.0);
-    let cx = view.center_x.clamp(0.0, 1.0);
-    let cy = view.center_y.clamp(0.0, 1.0);
-
-    // Compute exact normalized cover-crop dimensions relative to source (iw, ih), then scale directly to w x h.
-    let cw_expr = format!("(if(gt(iw/ih,{dar:.5}),({dar:.5})/(iw/ih),1)/{z:.5})");
-    let ch_expr = format!("(if(gt(iw/ih,{dar:.5}),1,(iw/ih)/({dar:.5}))/{z:.5})");
-    let crop_w = format!("iw*{cw_expr}");
-    let crop_h = format!("ih*{ch_expr}");
-    let crop_x = format!("max(0,min(iw-({crop_w}),iw*{cx:.5}-({crop_w})/2))");
-    let crop_y = format!("max(0,min(ih-({crop_h}),ih*{cy:.5}-({crop_h})/2))");
-    format!("crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale={w}:{h},format=bgra")
-}
-
 fn spawn_win32_window_thread(
     shared: Arc<ViewerShared>,
     geom: WindowGeometry,
@@ -793,49 +876,25 @@ fn spawn_win32_window_thread(
             let class_name = to_wide("GateWatchNativePopupClass");
             let win_title = to_wide(&title);
 
-            let (ex_style, style, win_x, win_y, win_w, win_h) = if borderless_overlay {
-                let mut ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
+            // Both motion popup AND placement window are borderless WS_POPUP with zero title bar!
+            let mut ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+            if borderless_overlay {
+                ex |= WS_EX_NOACTIVATE | WS_EX_LAYERED;
                 if click_through {
                     ex |= WS_EX_TRANSPARENT;
                 }
-                (
-                    ex,
-                    WS_POPUP,
-                    geom.x,
-                    geom.y,
-                    geom.width as i32,
-                    geom.height as i32,
-                )
-            } else {
-                let ex = WS_EX_TOPMOST;
-                let st = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
-                let mut r = RECT {
-                    left: geom.x,
-                    top: geom.y,
-                    right: geom.x + geom.width as i32,
-                    bottom: geom.y + geom.height as i32,
-                };
-                AdjustWindowRectEx(&mut r, st, 0, ex);
-                (
-                    ex,
-                    st,
-                    r.left,
-                    r.top,
-                    (r.right - r.left).max(160),
-                    (r.bottom - r.top).max(120),
-                )
-            };
+            }
 
             let raw_param = Arc::into_raw(Arc::clone(&shared));
             let hwnd = CreateWindowExW(
-                ex_style,
+                ex,
                 class_name.as_ptr(),
                 win_title.as_ptr(),
-                style,
-                win_x,
-                win_y,
-                win_w,
-                win_h,
+                WS_POPUP,
+                geom.x,
+                geom.y,
+                geom.width as i32,
+                geom.height as i32,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 hinst,
@@ -869,7 +928,7 @@ fn spawn_win32_window_thread(
     })
 }
 
-fn spawn_popup_lod_and_hd_feeder(
+fn spawn_single_rtsp_popup_feeder(
     shared: Arc<ViewerShared>,
     cfg: Config,
     latest_yuv: Option<SharedYuvFrame>,
@@ -879,161 +938,116 @@ fn spawn_popup_lod_and_hd_feeder(
     thread::spawn(move || {
         let w = (out_w & !1).max(2);
         let h = (out_h & !1).max(2);
-        let hd_active = Arc::new(AtomicBool::new(false));
         let view = cfg.popup.view;
-        let is_single_main = cfg.stream.mode == SourceMode::Rtsp
-            && cfg.stream.rtsp_mode == RtspMode::SingleMain;
 
-        // 1. Live instant feed from daemon SharedYuvFrame OR Shared Memory (`Local\GateWatchLiveYuv`)!
-        let has_live_source = latest_yuv.is_some() || ShmReader::open().is_some();
-        let lod_handle = if let Some(ref yuv_src) = latest_yuv {
-            let shared_lod = Arc::clone(&shared);
-            let hd_flag = Arc::clone(&hd_active);
-            let yuv_arc = Arc::clone(yuv_src);
-            Some(thread::spawn(move || {
-                let mut last_seq = 0u64;
-                while !shared_lod.stop.load(Ordering::Relaxed)
-                    && shared_lod.alive.load(Ordering::Relaxed)
-                    && !hd_flag.load(Ordering::Relaxed)
-                {
-                    let maybe_frame = {
-                        let guard = yuv_arc.lock().unwrap();
-                        guard.as_ref().and_then(|f| {
-                            if f.seq != last_seq {
-                                Some(f.clone())
-                            } else {
-                                None
-                            }
-                        })
-                    };
-                    if let Some(f) = maybe_frame {
-                        last_seq = f.seq;
-                        let bgra = yuv420_to_bgra_cover(&f, &view, w, h);
-                        shared_lod.push_bgra_frame(w, h, bgra);
-                    }
-                    thread::sleep(Duration::from_millis(20));
+        // 1. Prefer daemon's in-process SharedYuvFrame (instant, 0 extra connections).
+        if let Some(ref yuv_src) = latest_yuv {
+            let mut last_seq = 0u64;
+            while !shared.stop.load(Ordering::Relaxed) && shared.alive.load(Ordering::Relaxed) {
+                let maybe_frame = {
+                    let guard = yuv_src.lock().unwrap();
+                    guard.as_ref().and_then(|f| {
+                        if f.seq != last_seq {
+                            Some(f.clone())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(f) = maybe_frame {
+                    last_seq = f.seq;
+                    let bgra = yuv420_to_bgra_cover(&f, &view, w, h);
+                    shared.push_bgra_frame(w, h, bgra);
                 }
-            }))
-        } else if let Some(shm) = ShmReader::open() {
-            let shared_lod = Arc::clone(&shared);
-            let hd_flag = Arc::clone(&hd_active);
-            Some(thread::spawn(move || {
-                let mut last_seq = 0u64;
-                while !shared_lod.stop.load(Ordering::Relaxed)
-                    && shared_lod.alive.load(Ordering::Relaxed)
-                    && !hd_flag.load(Ordering::Relaxed)
-                {
-                    if let Some(f) = shm.try_read_if_newer(last_seq) {
-                        last_seq = f.seq;
-                        let bgra = yuv420_to_bgra_cover(&f, &view, w, h);
-                        shared_lod.push_bgra_frame(w, h, bgra);
-                    }
-                    thread::sleep(Duration::from_millis(20));
-                }
-            }))
-        } else {
-            None
-        };
-
-        // If we are already streaming full Main stream (SingleMain mode) or Webcam via daemon/shm,
-        // skip opening a second ffmpeg process completely!
-        if (is_single_main || cfg.stream.mode == SourceMode::Webcam) && has_live_source {
-            if let Some(lh) = lod_handle {
-                let _ = lh.join();
+                thread::sleep(Duration::from_millis(20));
             }
             return;
         }
 
-        // 2. High-definition Main Stream ffmpeg pipe (expression cover-fill crop, or YUV->rotate when rotated!).
-        if let Some(ffmpeg) = cfg.resolve_ffmpeg() {
-            let timeout_us = (cfg.stream.stream_timeout_seconds.max(3) * 1_000_000).to_string();
-            if let Ok(input_args) = build_ffmpeg_input_args(&cfg, &timeout_us, true) {
-                if view.rotation_deg.abs() >= 0.05 {
-                    let probe_res = cfg
-                        .resolve_ffprobe()
-                        .and_then(|fp| probe_source_resolution(&fp, &cfg, true).ok())
-                        .unwrap_or((1280, 720));
-                    let rw = (probe_res.0 & !1).max(2);
-                    let rh = (probe_res.1 & !1).max(2);
-                    let mut args = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
-                    args.extend(input_args);
-                    args.extend([
-                        "-vf".into(),
-                        format!("scale={rw}:{rh},format=yuv420p"),
-                        "-f".into(),
-                        "rawvideo".into(),
-                        "pipe:1".into(),
-                    ]);
-                    if let Ok(mut child) = Command::new(&ffmpeg)
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .args(&args)
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null())
-                        .spawn()
-                    {
-                        let mut stdout = child.stdout.take().expect("piped stdout");
-                        shared.register_child(child);
-                        let y_len = (rw as usize) * (rh as usize);
-                        let mut buf = vec![0u8; y_len + y_len / 2];
-                        let mut seq = 0u64;
-                        while !shared.stop.load(Ordering::Relaxed)
-                            && shared.alive.load(Ordering::Relaxed)
-                        {
-                            if stdout.read_exact(&mut buf).is_err() {
-                                break;
-                            }
-                            seq += 1;
-                            hd_active.store(true, Ordering::Relaxed);
-                            let yuv = YuvFrame {
-                                seq,
-                                width: rw,
-                                height: rh,
-                                data: buf.clone(),
-                            };
-                            let bgra = yuv420_to_bgra_cover(&yuv, &view, w, h);
-                            shared.push_bgra_frame(w, h, bgra);
-                        }
-                    }
+        // 2. Otherwise read daemon's RAM Shared Memory (`Local\GateWatchLiveYuv`)!
+        if let Some(shm) = ShmReader::open() {
+            let mut last_seq = 0u64;
+            let mut got_shm = false;
+            let start = Instant::now();
+            while !shared.stop.load(Ordering::Relaxed) && shared.alive.load(Ordering::Relaxed) {
+                if let Some(f) = shm.try_read_if_newer(last_seq) {
+                    last_seq = f.seq;
+                    got_shm = true;
+                    let bgra = yuv420_to_bgra_cover(&f, &view, w, h);
+                    shared.push_bgra_frame(w, h, bgra);
+                } else if !got_shm && start.elapsed() > Duration::from_millis(600) {
+                    break;
                 } else {
-                    let vf = build_ffmpeg_cover_filter(view, w, h);
-                    let mut args = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
-                    args.extend(input_args);
-                    args.extend([
-                        "-vf".into(),
-                        vf,
-                        "-f".into(),
-                        "rawvideo".into(),
-                        "pipe:1".into(),
-                    ]);
-
-                    if let Ok(mut child) = Command::new(&ffmpeg)
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .args(&args)
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null())
-                        .spawn()
-                    {
-                        let mut stdout = child.stdout.take().expect("piped stdout");
-                        shared.register_child(child);
-                        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
-                        while !shared.stop.load(Ordering::Relaxed)
-                            && shared.alive.load(Ordering::Relaxed)
-                        {
-                            if stdout.read_exact(&mut buf).is_err() {
-                                break;
-                            }
-                            hd_active.store(true, Ordering::Relaxed);
-                            shared.push_bgra_frame(w, h, buf.clone());
-                        }
-                    }
+                    thread::sleep(Duration::from_millis(20));
                 }
+            }
+            if got_shm || shared.stop.load(Ordering::Relaxed) || !shared.alive.load(Ordering::Relaxed)
+            {
+                return;
             }
         }
 
-        shared.kill_all_children();
-        if let Some(lh) = lod_handle {
-            let _ = lh.join();
+        // 3. Fallback: direct TCP RTSP ffmpeg pipe if daemon isn't running yet.
+        let Some(ffmpeg) = cfg.resolve_ffmpeg() else {
+            shared.set_status("ffmpeg.exe not found — check FFmpeg tab.");
+            return;
+        };
+        let Some(ffprobe) = cfg.resolve_ffprobe() else {
+            shared.set_status("ffprobe.exe not found alongside ffmpeg.exe.");
+            return;
+        };
+        let Ok((raw_w, raw_h)) =
+            probe_rtsp_resolution(&ffprobe, &cfg.stream.rtsp_url, cfg.stream.stream_timeout_seconds)
+        else {
+            shared.set_status("Failed probing RTSP stream.");
+            return;
+        };
+        let rw = (raw_w & !1).max(2);
+        let rh = (raw_h & !1).max(2);
+        let Ok(input_args) =
+            build_ffmpeg_rtsp_tcp_args(&cfg.stream.rtsp_url, cfg.stream.stream_timeout_seconds)
+        else {
+            return;
+        };
+
+        let mut args = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+        args.extend(input_args);
+        args.extend([
+            "-vf".into(),
+            format!("scale={rw}:{rh},format=yuv420p"),
+            "-f".into(),
+            "rawvideo".into(),
+            "pipe:1".into(),
+        ]);
+
+        if let Ok(mut child) = Command::new(&ffmpeg)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let mut stdout = child.stdout.take().expect("piped stdout");
+            shared.register_child(child);
+            let y_len = (rw as usize) * (rh as usize);
+            let mut buf = vec![0u8; y_len + y_len / 2];
+            let mut seq = 0u64;
+            while !shared.stop.load(Ordering::Relaxed) && shared.alive.load(Ordering::Relaxed) {
+                if stdout.read_exact(&mut buf).is_err() {
+                    break;
+                }
+                seq += 1;
+                let yuv = YuvFrame {
+                    seq,
+                    width: rw,
+                    height: rh,
+                    data: buf.clone(),
+                };
+                let bgra = yuv420_to_bgra_cover(&yuv, &view, w, h);
+                shared.push_bgra_frame(w, h, bgra);
+            }
         }
+        shared.kill_all_children();
     })
 }
 
@@ -1061,7 +1075,7 @@ fn spawn_placement_yuv_feeder(shared: Arc<ViewerShared>, cfg: Config) -> thread:
             }
         }
 
-        // 2. Fallback: open ffmpeg directly if daemon isn't streaming yet.
+        // 2. Fallback: open TCP RTSP directly if daemon isn't streaming yet.
         let Some(ffmpeg) = cfg.resolve_ffmpeg() else {
             shared.set_status("ffmpeg.exe not found — check FFmpeg tab.");
             return;
@@ -1070,48 +1084,30 @@ fn spawn_placement_yuv_feeder(shared: Arc<ViewerShared>, cfg: Config) -> thread:
             shared.set_status("ffprobe.exe not found alongside ffmpeg.exe.");
             return;
         };
-
-        shared.set_status("Probing stream resolution...");
-        let mut prefer_main = cfg.stream.mode != SourceMode::Rtsp
-            || cfg.stream.rtsp_mode == RtspMode::SingleMain
-            || cfg.stream.rtsp_sub_url.trim().is_empty();
-        let probe_res = match probe_source_resolution(&ffprobe, &cfg, prefer_main) {
-            Ok(res) => Ok(res),
-            Err(first_err) => {
-                if !prefer_main && !cfg.stream.rtsp_main_url.trim().is_empty() {
-                    prefer_main = true;
-                    shared.set_status("Sub-stream probe failed — trying main stream...");
-                    probe_source_resolution(&ffprobe, &cfg, true)
-                } else {
-                    Err(first_err)
-                }
-            }
-        };
-        let (raw_w, raw_h) = match probe_res {
+        shared.set_status("Connecting to RTSP stream...");
+        let (raw_w, raw_h) = match probe_rtsp_resolution(
+            &ffprobe,
+            &cfg.stream.rtsp_url,
+            cfg.stream.stream_timeout_seconds,
+        ) {
             Ok(res) => res,
             Err(e) => {
                 shared.set_status(format!("Stream error: {e}"));
                 return;
             }
         };
-
         let (w, h) = if raw_w > 1280 {
             let nh = ((raw_h as f32 * (1280.0 / raw_w as f32)).round() as u32) & !1;
             (1280u32, nh.max(2))
         } else {
             ((raw_w & !1).max(2), (raw_h & !1).max(2))
         };
-
-        let timeout_us = (cfg.stream.stream_timeout_seconds.max(3) * 1_000_000).to_string();
-        let input_args = match build_ffmpeg_input_args(&cfg, &timeout_us, prefer_main) {
-            Ok(a) => a,
-            Err(e) => {
-                shared.set_status(e);
-                return;
-            }
+        let Ok(input_args) =
+            build_ffmpeg_rtsp_tcp_args(&cfg.stream.rtsp_url, cfg.stream.stream_timeout_seconds)
+        else {
+            shared.set_status("RTSP URL is empty.");
+            return;
         };
-
-        shared.set_status("Starting live preview...");
         let mut args = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
         args.extend(input_args);
         args.extend([
@@ -1121,39 +1117,32 @@ fn spawn_placement_yuv_feeder(shared: Arc<ViewerShared>, cfg: Config) -> thread:
             "rawvideo".into(),
             "pipe:1".into(),
         ]);
-
-        match Command::new(&ffmpeg)
+        if let Ok(mut child) = Command::new(&ffmpeg)
             .creation_flags(CREATE_NO_WINDOW)
             .args(&args)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
         {
-            Ok(mut child) => {
-                let mut stdout = child.stdout.take().expect("piped stdout");
-                shared.register_child(child);
-                let y_len = (w as usize) * (h as usize);
-                let frame_len = y_len + y_len / 2;
-                let mut buf = vec![0u8; frame_len];
-                let mut seq = 0u64;
-                while !shared.stop.load(Ordering::Relaxed) && shared.alive.load(Ordering::Relaxed) {
-                    if stdout.read_exact(&mut buf).is_err() {
-                        if !shared.stop.load(Ordering::Relaxed) {
-                            shared.set_status("Stream disconnected.");
-                        }
-                        break;
+            let mut stdout = child.stdout.take().expect("piped stdout");
+            shared.register_child(child);
+            let y_len = (w as usize) * (h as usize);
+            let mut buf = vec![0u8; y_len + y_len / 2];
+            let mut seq = 0u64;
+            while !shared.stop.load(Ordering::Relaxed) && shared.alive.load(Ordering::Relaxed) {
+                if stdout.read_exact(&mut buf).is_err() {
+                    if !shared.stop.load(Ordering::Relaxed) {
+                        shared.set_status("Stream disconnected.");
                     }
-                    seq += 1;
-                    shared.push_placement_yuv(YuvFrame {
-                        seq,
-                        width: w,
-                        height: h,
-                        data: buf.clone(),
-                    });
+                    break;
                 }
-            }
-            Err(e) => {
-                shared.set_status(format!("Failed launching ffmpeg: {e}"));
+                seq += 1;
+                shared.push_placement_yuv(YuvFrame {
+                    seq,
+                    width: w,
+                    height: h,
+                    data: buf.clone(),
+                });
             }
         }
         shared.kill_all_children();
@@ -1173,8 +1162,8 @@ impl ViewerPopup {
         latest_yuv: Option<SharedYuvFrame>,
         duration_override: Option<u64>,
     ) -> Result<Self, String> {
-        if !cfg.stream.is_popup_configured() {
-            return Err("Video source is not configured".into());
+        if !cfg.stream.is_configured() {
+            return Err("RTSP URL is not configured".into());
         }
         if cfg.resolve_ffmpeg().is_none() {
             return Err("ffmpeg.exe not found".into());
@@ -1222,7 +1211,7 @@ impl ViewerPopup {
             "GateWatch".into(),
         );
         let feed_thread =
-            spawn_popup_lod_and_hd_feeder(Arc::clone(&shared), cfg.clone(), latest_yuv, w, h);
+            spawn_single_rtsp_popup_feeder(Arc::clone(&shared), cfg.clone(), latest_yuv, w, h);
 
         let dur = duration_override
             .unwrap_or(cfg.popup.duration_seconds)
@@ -1263,24 +1252,15 @@ pub struct ViewerPlacementSession {
     shared: Arc<ViewerShared>,
     ui_thread: Option<thread::JoinHandle<()>>,
     feed_thread: Option<thread::JoinHandle<()>>,
-    using_webcam_yield: bool,
 }
 
 impl ViewerPlacementSession {
     pub fn start(cfg: &Config) -> Result<Self, String> {
-        if !cfg.stream.is_popup_configured() {
-            return Err("Configure an Input Source first before placing the window.".into());
+        if !cfg.stream.is_configured() {
+            return Err("Configure an RTSP URL first before placing the window.".into());
         }
         if cfg.resolve_ffmpeg().is_none() {
             return Err("ffmpeg.exe not found".into());
-        }
-
-        // Only yield the webcam if daemon shared memory isn't available!
-        let has_shm = ShmReader::open().is_some();
-        let using_webcam_yield = cfg.stream.mode == SourceMode::Webcam && !has_shm;
-        if using_webcam_yield {
-            set_external_webcam_yield(true);
-            thread::sleep(Duration::from_millis(260));
         }
 
         let geom = resolve_popup_geometry(cfg);
@@ -1306,7 +1286,6 @@ impl ViewerPlacementSession {
             shared,
             ui_thread: Some(ui_thread),
             feed_thread: Some(feed_thread),
-            using_webcam_yield,
         })
     }
 
@@ -1341,10 +1320,6 @@ impl ViewerPlacementSession {
         if let Some(h) = self.feed_thread.take() {
             let _ = h.join();
         }
-        if self.using_webcam_yield {
-            set_external_webcam_yield(false);
-            self.using_webcam_yield = false;
-        }
     }
 }
 
@@ -1354,7 +1329,9 @@ impl Drop for ViewerPlacementSession {
     }
 }
 
-pub fn capture_window_geometry_and_ratio(hwnd: isize) -> Option<(WindowGeometry, Option<RatioGeometry>)> {
+pub fn capture_window_geometry_and_ratio(
+    hwnd: isize,
+) -> Option<(WindowGeometry, Option<RatioGeometry>)> {
     unsafe {
         let hwnd = hwnd as HWND;
         let mut rect = RECT {
@@ -1385,7 +1362,9 @@ pub fn capture_window_geometry_and_ratio(hwnd: isize) -> Option<(WindowGeometry,
         let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut info: MONITORINFOEXW = std::mem::zeroed();
         info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        let ratio = if !hmon.is_null() && GetMonitorInfoW(hmon, &mut info as *mut _ as *mut MONITORINFO) != 0 {
+        let ratio = if !hmon.is_null()
+            && GetMonitorInfoW(hmon, &mut info as *mut _ as *mut MONITORINFO) != 0
+        {
             let mon = info.monitorInfo.rcMonitor;
             let mw = (mon.right - mon.left).max(1) as f32;
             let mh = (mon.bottom - mon.top).max(1) as f32;
@@ -1401,45 +1380,5 @@ pub fn capture_window_geometry_and_ratio(hwnd: isize) -> Option<(WindowGeometry,
         };
 
         Some((geom, ratio))
-    }
-}
-
-fn webcam_yield_lock_path() -> PathBuf {
-    std::env::temp_dir().join("gatewatch-webcam-yield.pid")
-}
-
-pub fn set_external_webcam_yield(active: bool) {
-    let path = webcam_yield_lock_path();
-    if active {
-        let _ = std::fs::write(path, std::process::id().to_string());
-    } else {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-pub fn is_external_webcam_yield_active() -> bool {
-    let path = webcam_yield_lock_path();
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    let Ok(pid) = raw.trim().parse::<u32>() else {
-        let _ = std::fs::remove_file(&path);
-        return false;
-    };
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            let _ = std::fs::remove_file(&path);
-            return false;
-        }
-        let mut exit_code: u32 = 0;
-        let ok = GetExitCodeProcess(handle, &mut exit_code) != 0;
-        CloseHandle(handle);
-        if ok && exit_code == STILL_ACTIVE_CODE {
-            true
-        } else {
-            let _ = std::fs::remove_file(&path);
-            false
-        }
     }
 }
